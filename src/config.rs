@@ -1,7 +1,10 @@
+use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +79,13 @@ pub struct GuardConfig {
     pub trusted_system_paths: Vec<String>,
     #[serde(default)]
     pub user_exclusions: Vec<String>,
+    /// Folders and programs the user deleted from the lists. The automatic search at start skips
+    /// them; pressing the search button brings them back.
+    #[serde(default)]
+    pub removed_by_user: Vec<String>,
+    /// Set when the settings file was unreadable; shown to the user once.
+    #[serde(skip)]
+    pub load_warning: Option<String>,
     pub protected_apps: Vec<ProtectedAppRule>,
 }
 
@@ -114,6 +124,8 @@ impl Default for GuardConfig {
                 "c:\\programdata\\microsoft\\windows defender\\platform\\".to_string(),
             ],
             user_exclusions: Vec::new(),
+            removed_by_user: Vec::new(),
+            load_warning: None,
             protected_apps: Vec::new(),
         };
         cfg.scan_and_sync_installed_apps();
@@ -524,6 +536,7 @@ impl GuardConfig {
                     .user_exclusions
                     .iter()
                     .any(|e| e.to_lowercase() == low)
+                    && !self.removed_by_user.contains(&low)
                 {
                     self.user_exclusions.push(fm_candidate.to_string_lossy().to_string());
                     added_count += 1;
@@ -557,6 +570,8 @@ impl GuardConfig {
                 }
             }
             false
+        } else if self.removed_by_user.contains(&key) {
+            false
         } else {
             self.protected_apps.push(ProtectedAppRule {
                 name: name.to_string(),
@@ -568,6 +583,33 @@ impl GuardConfig {
             });
             true
         }
+    }
+
+    pub fn remove_protected_app(&mut self, idx: usize) {
+        if idx < self.protected_apps.len() {
+            let rule = self.protected_apps.remove(idx);
+            self.remember_removed(normalize_path_key(&rule.directory));
+        }
+    }
+
+    pub fn remove_trusted_program(&mut self, idx: usize) {
+        if idx < self.user_exclusions.len() {
+            let path = self.user_exclusions.remove(idx);
+            self.remember_removed(path.to_lowercase());
+        }
+    }
+
+    fn remember_removed(&mut self, key: String) {
+        if !self.removed_by_user.contains(&key) {
+            self.removed_by_user.push(key);
+        }
+    }
+
+    /// The search button: also offers again the folders the user had deleted. Programs removed
+    /// from the trusted list stay out, trust is only given on purpose.
+    pub fn search_again(&mut self) -> usize {
+        self.removed_by_user.retain(|key| key.ends_with(".exe"));
+        self.scan_and_sync_installed_apps()
     }
 
     pub fn add_custom_protected_app(
@@ -607,28 +649,61 @@ impl GuardConfig {
         }
     }
 
+    /// Never fails because of a damaged file: falls back to the last good copy, then to defaults.
     pub fn load_or_create(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-            let mut cfg: Self = toml::from_str(&raw)
-                .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
-            let added = cfg.scan_and_sync_installed_apps();
-            if added > 0 {
-                let _ = cfg.save(path);
-            }
-            Ok(cfg)
-        } else {
+        if !path.exists() {
             let cfg = Self::default();
             cfg.save(path)?;
-            Ok(cfg)
+            return Ok(cfg);
         }
+        let backup = with_suffix(path, ".bak");
+        let error = match Self::read(path) {
+            Ok((mut cfg, raw)) => {
+                if fs::read_to_string(&backup).ok().as_deref() != Some(raw.as_str()) {
+                    let _ = write_atomic(&backup, &raw);
+                }
+                if cfg.scan_and_sync_installed_apps() > 0 {
+                    let _ = cfg.save(path);
+                }
+                return Ok(cfg);
+            }
+            Err(e) => e,
+        };
+
+        let (mut cfg, what) = match Self::read(&backup) {
+            Ok((cfg, _)) => (cfg, "Загружены последние рабочие настройки."),
+            Err(_) => (Self::default(), "Загружены настройки по умолчанию."),
+        };
+        let kept = set_aside_broken(path);
+        let place = kept.as_deref().unwrap_or(path).display();
+        cfg.load_warning = Some(format!("{what} Повреждённый файл: {place} ({error:#})"));
+        // If the file could not be moved away, leave it alone for now.
+        if kept.is_some() {
+            cfg.save(path)?;
+        }
+        Ok(cfg)
+    }
+
+    fn read(path: &Path) -> Result<(Self, String)> {
+        let mut raw = fs::read_to_string(path);
+        for _ in 0..5 {
+            // Bad text will not get better, but a file held by another program will.
+            if !raw.as_ref().is_err_and(|e| e.kind() != ErrorKind::InvalidData) || !path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            raw = fs::read_to_string(path);
+        }
+        let raw = raw.context("не удалось прочитать")?;
+        let cfg = toml::from_str(&raw).context("ошибка в тексте")?;
+        Ok((cfg, raw))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let serialized = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(path, serialized)
-            .with_context(|| format!("Failed to write config: {}", path.display()))?;
+        write_atomic(path, &serialized)
+            .with_context(|| format!("Не удалось сохранить настройки: {}", path.display()))?;
+        let _ = write_atomic(&with_suffix(path, ".bak"), &serialized);
         Ok(())
     }
 
@@ -882,5 +957,62 @@ mod tests {
         cfg.freeze_in_protected_apps = true;
         cfg.response_mode = ResponseMode::Alert;
         assert_eq!(cfg.response_for(true), ResponseMode::Alert);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vigil-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn deleted_rule_stays_deleted_until_the_user_searches_again() {
+        let mut cfg = GuardConfig::bare_for_tests();
+        let add = |cfg: &mut GuardConfig| {
+            cfg.upsert_discovered_rule("App", "Игры", PathBuf::from(r"C:\Some App\Data"), vec![], true)
+        };
+        assert!(add(&mut cfg));
+        cfg.remove_protected_app(0);
+        // As after a restart: through the file and back.
+        let mut cfg: GuardConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert!(!add(&mut cfg));
+        assert!(cfg.protected_apps.is_empty());
+
+        // Adding the same folder by hand works at once.
+        cfg.add_custom_protected_app("Mine".into(), r"c:\some app\data".into(), r"C:\a.exe".into());
+        assert_eq!(cfg.protected_apps.len(), 1);
+        cfg.remove_protected_app(0);
+        cfg.search_again();
+        assert!(add(&mut cfg));
+    }
+
+    #[test]
+    fn damaged_settings_fall_back_to_the_last_good_copy() {
+        let dir = temp_dir("config");
+        let path = dir.join("config.toml");
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.poll_interval_ms = 321;
+        cfg.save(&path).unwrap();
+
+        fs::write(&path, "poll_interval_ms = \0\0\0").unwrap();
+        let loaded = GuardConfig::load_or_create(&path).unwrap();
+        assert_eq!(loaded.poll_interval_ms, 321);
+        assert!(loaded.load_warning.is_some());
+        let broken = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
+            .count();
+        assert_eq!(broken, 1);
+
+        // The repaired file loads quietly next time.
+        assert!(GuardConfig::load_or_create(&path).unwrap().load_warning.is_none());
+
+        // Both copies damaged: still starts, with defaults.
+        fs::write(&path, [0xFF, 0xFE, 0x00]).unwrap();
+        fs::write(with_suffix(&path, ".bak"), "???").unwrap();
+        let loaded = GuardConfig::load_or_create(&path).unwrap();
+        assert!(loaded.load_warning.is_some() && loaded.protection_enabled);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

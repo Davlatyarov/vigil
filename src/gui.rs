@@ -781,7 +781,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         UiAction::RescanInstalledApps => {
             let mut found_new = 0;
             ctx.update_config(|c| {
-                found_new = c.scan_and_sync_installed_apps();
+                found_new = c.search_again();
             });
             if found_new > 0 {
                 set_flash_message(&format!("Добавлено программ: {found_new}"));
@@ -814,9 +814,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::RemoveProtectedApp(idx) => {
             ctx.update_config(|c| {
-                if idx < c.protected_apps.len() {
-                    c.protected_apps.remove(idx);
-                }
+                c.remove_protected_app(idx);
             });
         }
         UiAction::ToggleAntiClipper => {
@@ -979,9 +977,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::RemoveWhitelistIndex(idx) => {
             ctx.update_config(|c| {
-                if idx < c.user_exclusions.len() {
-                    c.user_exclusions.remove(idx);
-                }
+                c.remove_trusted_program(idx);
             });
         }
         UiAction::ToggleAdminAutostart => {

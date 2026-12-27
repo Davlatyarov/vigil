@@ -6,6 +6,9 @@
 /config.toml
 /incidents.toml
 /canary_incidents.log
+/config.toml.*
+/incidents.toml.*
+/audit-restore.toml*
 
 # Decoys are generated at start-up. Reading them triggers Vigil.
 /canary_decoys/

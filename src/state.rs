@@ -1,5 +1,5 @@
 use crate::autostart::{current_user_sid, is_autostart_enabled, set_autostart};
-use crate::canary::{deploy_and_collect_targets, WatchedTargets};
+use crate::canary::{collect_protected_groups, deploy_and_collect_targets, WatchedTargets};
 use crate::clipper::ClipperShield;
 use crate::config::GuardConfig;
 use crate::incidents::IncidentStore;
@@ -82,6 +82,14 @@ impl AppContext {
 
         crate::tray::refresh_tray_tooltip(self);
         self.request_gui_repaint();
+    }
+
+    /// Finds files that appeared in the guarded folders since the last look.
+    pub fn refresh_protected_files(&self) {
+        // Holding the settings keeps `update_config` from storing a newer list in between.
+        let cfg = self.config.read().unwrap();
+        let groups = collect_protected_groups(&cfg);
+        self.targets.write().unwrap().protected_groups = groups;
     }
 
     pub fn request_gui_repaint(&self) {

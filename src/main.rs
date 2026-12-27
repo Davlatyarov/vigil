@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audit;
 mod autostart;
 mod canary;
 mod canvas;
@@ -10,6 +11,7 @@ mod incidents;
 mod monitor;
 mod responder;
 mod state;
+mod storage;
 mod tray;
 
 use crate::autostart::{
@@ -22,7 +24,7 @@ use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
 use crate::monitor::{is_process_elevated, poll_open_files, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
 use crate::state::{wide_null, AppContext};
-use crate::tray::init_system_tray;
+use crate::tray::{init_system_tray, send_tray_notification};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,7 +41,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, MB_ICONERROR, WM_CLOSE,
 };
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        // There is no console: without this the program would just not appear.
+        if !std::env::args().any(|arg| arg == "--self-test") {
+            show_error(&format!("Vigil не запустился или не выполнил команду.\n\n{e:#}"));
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -105,15 +117,11 @@ fn main() -> Result<()> {
             "on" | "enable" => set_autostart(true, cfg.response_mode)?,
             "off" | "disable" => set_autostart(false, cfg.response_mode)?,
             "admin-on" | "admin-off" => {
-                let result = if cmd == "admin-off" {
+                return if cmd == "admin-off" {
                     remove_admin_autostart()
                 } else {
                     install_admin_autostart(&cfg, &base_dir, for_user.as_deref())
                 };
-                if let Err(ref e) = result {
-                    show_error(&format!("{e:#}"));
-                }
-                return result;
             }
             _ => {}
         }
@@ -180,16 +188,22 @@ fn run_guard_locked(
     _singleton_guard: MutexGuard,
     base_dir: PathBuf,
     resolved_config_path: PathBuf,
-    cfg: GuardConfig,
+    mut cfg: GuardConfig,
     targets: crate::canary::WatchedTargets,
     start_in_background: bool,
 ) -> Result<()> {
+    let load_warning = cfg.load_warning.take();
     migrate_legacy_autostart(cfg.response_mode);
 
     let ctx = AppContext::new(base_dir, resolved_config_path, cfg, targets);
 
     // Initialize Windows 11 system tray icon
     let _tray_hwnd = init_system_tray(Arc::clone(&ctx), start_in_background)?;
+
+    if let Some(text) = load_warning {
+        // Shown even if notifications are off: the settings may have changed.
+        send_tray_notification(&ctx, "Файл настроек был повреждён", &text, true);
+    }
 
     // Spawn background real-time Canary & Telegram monitor thread
     let monitor_ctx = Arc::clone(&ctx);
@@ -255,7 +269,8 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         let r = ctx.targets.read().unwrap().canary_root.clone();
         (c, r)
     };
-    let mut kernel_audit = KernelAuditWatcher::initialize(&init_cfg, &init_root);
+    let mut kernel_audit = KernelAuditWatcher::initialize(&init_cfg, &init_root, &ctx.base_dir);
+    let mut audit_wanted = init_cfg.use_kernel_audit_when_elevated;
     ctx.kernel_audit_active
         .store(kernel_audit.is_active(), Ordering::Relaxed);
 
@@ -264,13 +279,27 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     let mut last_poll: Option<Instant> = None;
     let mut last_app_check: Option<Instant> = None;
+    const FILE_LIST_INTERVAL: Duration = Duration::from_secs(10);
+    let mut last_file_list = Some(Instant::now());
     let is_due = |last: Option<Instant>, interval: Duration| {
         last.map_or(true, |at| at.elapsed() >= interval)
     };
 
     while ctx.running.load(Ordering::Relaxed) {
         let current_cfg = ctx.config.read().unwrap().clone();
+        if current_cfg.use_kernel_audit_when_elevated != audit_wanted {
+            audit_wanted = current_cfg.use_kernel_audit_when_elevated;
+            kernel_audit.shut_down();
+            let root = ctx.targets.read().unwrap().canary_root.clone();
+            kernel_audit = KernelAuditWatcher::initialize(&current_cfg, &root, &ctx.base_dir);
+            ctx.kernel_audit_active
+                .store(kernel_audit.is_active(), Ordering::Relaxed);
+        }
         if current_cfg.protection_enabled {
+            if is_due(last_file_list, FILE_LIST_INTERVAL) {
+                last_file_list = Some(Instant::now());
+                ctx.refresh_protected_files();
+            }
             let (canary_root, canary_files, protected_groups) = {
                 let t = ctx.targets.read().unwrap();
                 (
@@ -308,6 +337,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         let sleep_ms = current_cfg.poll_interval_ms.clamp(60, 1000);
         thread::sleep(Duration::from_millis(sleep_ms));
     }
+    kernel_audit.shut_down();
 }
 
 fn detect_app_base_dir() -> PathBuf {

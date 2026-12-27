@@ -1,11 +1,10 @@
+use crate::audit::AuditSwitch;
 use crate::canary::{documents_decoy_dir, is_sensitive_protected_file};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
 use crate::state::wide_null;
 use std::mem::zeroed;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, FALSE, HANDLE, TRUE, WAIT_OBJECT_0,
 };
@@ -277,29 +276,12 @@ impl EventSubscription {
     }
 }
 
-/// Makes Windows log every read of a file inside `dir`. Needs admin rights.
-fn add_audit_rule(dir: &Path) -> bool {
-    let escaped = dir.to_string_lossy().replace('\'', "''");
-    let ps_script = format!(
-        "$ErrorActionPreference = 'Stop'; $p = '{escaped}'; \
-         $acl = Get-Acl -LiteralPath $p -Audit; \
-         $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0'); \
-         $rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, 'ReadData', 'ContainerInherit,ObjectInherit', 'None', 'Success'); \
-         $acl.SetAuditRule($rule); \
-         Set-Acl -LiteralPath $p -AclObject $acl"
-    );
-    Command::new("powershell.exe")
-        .creation_flags(0x0800_0000)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
 /// Zero-allocation in-process Kernel NTFS Security Audit watcher using `wevtapi.dll`.
 pub struct KernelAuditWatcher {
     enabled: bool,
     api: Option<NativeWevtApi>,
     subscription: Option<EventSubscription>,
+    switch: AuditSwitch,
     /// Folders that already have the audit rule, or where setting it failed (`false`).
     audited: Vec<(PathBuf, bool)>,
     canary_prefixes_lower: Vec<String>,
@@ -308,56 +290,50 @@ pub struct KernelAuditWatcher {
 }
 
 impl KernelAuditWatcher {
-    pub fn initialize(cfg: &GuardConfig, canary_root: &Path) -> Self {
-        if !cfg.use_kernel_audit_when_elevated || !is_process_elevated() {
-            return Self {
-                enabled: false,
-                api: None,
-                subscription: None,
-                audited: Vec::new(),
-                canary_prefixes_lower: Vec::new(),
-                protected_prefixes_lower: Vec::new(),
-                render_buf: Vec::new(),
-            };
-        }
-
-        let Some(api) = NativeWevtApi::load() else {
-            return Self {
-                enabled: false,
-                api: None,
-                subscription: None,
-                audited: Vec::new(),
-                canary_prefixes_lower: Vec::new(),
-                protected_prefixes_lower: Vec::new(),
-                render_buf: Vec::new(),
-            };
-        };
-
-        let audit_on = Command::new("auditpol.exe")
-            .creation_flags(0x0800_0000)
-            .args([
-                "/set",
-                "/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}",
-                "/success:enable",
-                "/failure:enable",
-            ])
-            .output()
-            .is_ok_and(|out| out.status.success());
-
-        let subscription =
-            EventSubscription::open(&api, "Security", "*[System[(EventID=4663)]]");
-
+    /// Without admin rights, or with the option off, the watcher stays inactive. Leftovers of an
+    /// earlier run are put back in the latter case.
+    pub fn initialize(cfg: &GuardConfig, canary_root: &Path, base_dir: &Path) -> Self {
         let mut watcher = Self {
-            enabled: audit_on && subscription.is_some(),
-            api: Some(api),
-            subscription,
+            enabled: false,
+            api: None,
+            subscription: None,
+            switch: AuditSwitch::open(base_dir),
             audited: Vec::new(),
             canary_prefixes_lower: Vec::new(),
             protected_prefixes_lower: Vec::new(),
-            render_buf: vec![0u16; 8192],
+            render_buf: Vec::new(),
         };
+        if !is_process_elevated() {
+            return watcher;
+        }
+        if !cfg.use_kernel_audit_when_elevated {
+            watcher.switch.restore();
+            return watcher;
+        }
+        let Some(api) = NativeWevtApi::load() else {
+            return watcher;
+        };
+        let audit_on = watcher.switch.enable_policy();
+        watcher.subscription = EventSubscription::open(&api, "Security", "*[System[(EventID=4663)]]");
+        watcher.enabled = audit_on && watcher.subscription.is_some();
+        watcher.api = Some(api);
+        watcher.render_buf = vec![0u16; 8192];
         watcher.sync_watched_prefixes(cfg, canary_root);
         watcher
+    }
+
+    /// Stops watching and returns the audit settings of Windows to what they were.
+    pub fn shut_down(&mut self) {
+        self.enabled = false;
+        if let (Some(api), Some(sub)) = (&self.api, self.subscription.take()) {
+            unsafe {
+                (api.evt_close)(sub.handle);
+                CloseHandle(sub.signal);
+            }
+        }
+        if is_process_elevated() {
+            self.switch.restore();
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -395,12 +371,20 @@ impl KernelAuditWatcher {
             .chain(cfg.protected_apps.iter().filter(|r| r.enabled).map(|r| r.directory.clone()))
             .filter(|dir| dir.exists())
             .collect();
-        self.audited.retain(|(dir, _)| wanted.contains(dir));
-        for dir in wanted {
-            if !self.audited.iter().any(|(known, _)| *known == dir) {
-                let ok = add_audit_rule(&dir);
-                self.audited.push((dir, ok));
-            }
+        let (kept, gone): (Vec<_>, Vec<_>) =
+            self.audited.drain(..).partition(|(dir, _)| wanted.contains(dir));
+        self.audited = kept;
+        if !gone.is_empty() {
+            let gone: Vec<PathBuf> = gone.into_iter().map(|(dir, _)| dir).collect();
+            self.switch.remove_rules(&gone);
+        }
+        let new: Vec<PathBuf> = wanted
+            .into_iter()
+            .filter(|dir| !self.audited.iter().any(|(known, _)| known == dir))
+            .collect();
+        if !new.is_empty() {
+            let results = self.switch.add_rules(&new);
+            self.audited.extend(new.into_iter().zip(results));
         }
     }
 
@@ -534,7 +518,8 @@ fn parse_hex_or_dec_u32(raw: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     #[test]

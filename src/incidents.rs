@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::storage::{set_aside_broken, write_atomic};
 use std::fs;
 use std::path::Path;
 
@@ -48,8 +49,10 @@ pub struct IncidentStore {
 impl IncidentStore {
     pub fn load(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(store) = toml::from_str::<IncidentStore>(&raw) {
-                return store;
+            match toml::from_str::<IncidentStore>(&raw) {
+                Ok(store) => return store,
+                // The next record would overwrite the old journal otherwise.
+                Err(_) => drop(set_aside_broken(path)),
             }
         }
         Self::default()
@@ -57,7 +60,7 @@ impl IncidentStore {
 
     pub fn save(&self, path: &Path) {
         if let Ok(serialized) = toml::to_string_pretty(self) {
-            let _ = fs::write(path, serialized);
+            let _ = write_atomic(path, &serialized);
         }
     }
 
