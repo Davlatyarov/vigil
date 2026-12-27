@@ -1,10 +1,14 @@
-use crate::audit::AuditSwitch;
-use crate::canary::{documents_decoy_dir, is_sensitive_protected_file};
+use crate::audit::{cover_files, AuditSwitch};
+use crate::canary::{clean_win_path, documents_decoy_dir, is_sensitive_protected_file, WatchedTargets};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
+use crate::sacl::enable_privilege;
 use crate::state::wide_null;
+use std::fs::File;
+use std::io::Read;
 use std::mem::zeroed;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, FALSE, HANDLE, TRUE, WAIT_OBJECT_0,
 };
@@ -276,14 +280,64 @@ impl EventSubscription {
     }
 }
 
+/// A folder with the audit rule. That the rule is set does not prove that events arrive, so Vigil
+/// regularly reads a file there itself and waits for Windows to report it.
+struct AuditedDir {
+    dir: PathBuf,
+    rule_ok: bool,
+    /// Lower case path of the file read last.
+    probe: String,
+    probed_at: Option<Instant>,
+    confirmed_at: Option<Instant>,
+}
+
+impl AuditedDir {
+    const RETRY: Duration = Duration::from_secs(30);
+    const REPEAT: Duration = Duration::from_secs(600);
+    const ANSWER_TIME: Duration = Duration::from_secs(10);
+
+    fn is_confirmed(&self) -> bool {
+        match (self.confirmed_at, self.probed_at) {
+            (Some(confirmed), Some(probed)) => {
+                confirmed >= probed || probed.elapsed() < Self::ANSWER_TIME
+            }
+            _ => false,
+        }
+    }
+
+    fn probe_if_due(&mut self, targets: &WatchedTargets) {
+        let interval = if self.is_confirmed() { Self::REPEAT } else { Self::RETRY };
+        if self.probed_at.is_some_and(|at| at.elapsed() < interval) {
+            return;
+        }
+        self.probed_at = Some(Instant::now());
+        let dir = clean_win_path(&self.dir);
+        let files: Vec<PathBuf> = targets
+            .canary_files
+            .iter()
+            .chain(targets.protected_groups.iter().flat_map(|(_, files)| files))
+            .filter(|file| file.starts_with(&dir))
+            .cloned()
+            .collect();
+        self.rule_ok = cover_files(&dir, &files);
+        self.probe.clear();
+        for file in &files {
+            let read = File::open(file).and_then(|mut f| f.read(&mut [0u8; 1]));
+            if read.is_ok_and(|n| n > 0) {
+                self.probe = file.to_string_lossy().to_lowercase();
+                break;
+            }
+        }
+    }
+}
+
 /// Zero-allocation in-process Kernel NTFS Security Audit watcher using `wevtapi.dll`.
 pub struct KernelAuditWatcher {
     enabled: bool,
     api: Option<NativeWevtApi>,
     subscription: Option<EventSubscription>,
     switch: AuditSwitch,
-    /// Folders that already have the audit rule, or where setting it failed (`false`).
-    audited: Vec<(PathBuf, bool)>,
+    audited: Vec<AuditedDir>,
     canary_prefixes_lower: Vec<String>,
     protected_prefixes_lower: Vec<String>,
     render_buf: Vec<u16>,
@@ -292,7 +346,7 @@ pub struct KernelAuditWatcher {
 impl KernelAuditWatcher {
     /// Without admin rights, or with the option off, the watcher stays inactive. Leftovers of an
     /// earlier run are put back in the latter case.
-    pub fn initialize(cfg: &GuardConfig, canary_root: &Path, base_dir: &Path) -> Self {
+    pub fn initialize(cfg: &GuardConfig, targets: &WatchedTargets, base_dir: &Path) -> Self {
         let mut watcher = Self {
             enabled: false,
             api: None,
@@ -303,7 +357,7 @@ impl KernelAuditWatcher {
             protected_prefixes_lower: Vec::new(),
             render_buf: Vec::new(),
         };
-        if !is_process_elevated() {
+        if !is_process_elevated() || !enable_privilege() {
             return watcher;
         }
         if !cfg.use_kernel_audit_when_elevated {
@@ -318,7 +372,7 @@ impl KernelAuditWatcher {
         watcher.enabled = audit_on && watcher.subscription.is_some();
         watcher.api = Some(api);
         watcher.render_buf = vec![0u16; 8192];
-        watcher.sync_watched_prefixes(cfg, canary_root);
+        watcher.sync_watched_prefixes(cfg, targets);
         watcher
     }
 
@@ -340,14 +394,14 @@ impl KernelAuditWatcher {
         self.enabled
     }
 
-    /// `true` if every watched folder reports reads through the audit log, so that polling is
+    /// `true` if every watched folder is proven to report reads through the audit log, so that polling is
     /// only a backstop.
     pub fn covers_everything(&self) -> bool {
-        self.enabled && self.audited.iter().all(|(_, ok)| *ok)
+        self.enabled && self.audited.iter().all(|a| a.rule_ok && a.is_confirmed())
     }
 
-    pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, canary_root: &Path) {
-        let canary_dirs: Vec<PathBuf> = std::iter::once(canary_root.to_path_buf())
+    pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, targets: &WatchedTargets) {
+        let canary_dirs: Vec<PathBuf> = std::iter::once(targets.canary_root.clone())
             .chain(documents_decoy_dir())
             .filter(|dir| dir.exists())
             .collect();
@@ -372,19 +426,28 @@ impl KernelAuditWatcher {
             .filter(|dir| dir.exists())
             .collect();
         let (kept, gone): (Vec<_>, Vec<_>) =
-            self.audited.drain(..).partition(|(dir, _)| wanted.contains(dir));
+            self.audited.drain(..).partition(|a| wanted.contains(&a.dir));
         self.audited = kept;
         if !gone.is_empty() {
-            let gone: Vec<PathBuf> = gone.into_iter().map(|(dir, _)| dir).collect();
+            let gone: Vec<PathBuf> = gone.into_iter().map(|a| a.dir).collect();
             self.switch.remove_rules(&gone);
         }
         let new: Vec<PathBuf> = wanted
             .into_iter()
-            .filter(|dir| !self.audited.iter().any(|(known, _)| known == dir))
+            .filter(|dir| !self.audited.iter().any(|a| a.dir == *dir))
             .collect();
         if !new.is_empty() {
-            let results = self.switch.add_rules(&new);
-            self.audited.extend(new.into_iter().zip(results));
+            self.switch.add_rules(&new);
+            self.audited.extend(new.into_iter().map(|dir| AuditedDir {
+                dir,
+                rule_ok: false,
+                probe: String::new(),
+                probed_at: None,
+                confirmed_at: None,
+            }));
+        }
+        for audited in &mut self.audited {
+            audited.probe_if_due(targets);
         }
     }
 
@@ -414,6 +477,15 @@ impl KernelAuditWatcher {
             };
             let obj_lower = obj_name.to_lowercase();
             let obj_path = Path::new(&obj_name);
+            let pid = extract_event_data(&xml, "ProcessId")
+                .and_then(|s| parse_hex_or_dec_u32(&s))
+                .unwrap_or(0);
+            if pid == std::process::id() {
+                for audited in self.audited.iter_mut().filter(|a| a.probe == obj_lower) {
+                    audited.confirmed_at = Some(Instant::now());
+                }
+                continue;
+            }
 
             let is_canary_hit = self
                 .canary_prefixes_lower
@@ -429,9 +501,6 @@ impl KernelAuditWatcher {
                 && is_sensitive_protected_file(obj_path);
 
             if is_canary_hit || is_protected_hit {
-                let pid = extract_event_data(&xml, "ProcessId")
-                    .and_then(|s| parse_hex_or_dec_u32(&s))
-                    .unwrap_or(0);
                 let proc_name = extract_event_data(&xml, "ProcessName");
 
                 if responder.evaluate_and_respond(
@@ -520,7 +589,6 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     #[test]
     fn finds_another_process_holding_a_file() {
@@ -605,5 +673,67 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(got[0].contains("Vigil test"));
         assert!(sub.drain(&api, &mut buf).is_empty());
+    }
+
+    /// The whole admin path on files that do not take over the rule from their folder.
+    #[test]
+    #[ignore = "needs admin rights; briefly changes the audit settings and puts them back"]
+    fn a_very_short_read_is_noticed() {
+        let me = std::process::id();
+        let base = std::env::current_exe().unwrap().with_file_name(format!("short-read-{me}"));
+        let decoys = base.join("decoys");
+        let file = decoys.join("wallets").join("seed.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "decoy").unwrap();
+        assert!(enable_privilege());
+        // What .NET's "protected" flag looked like on the real decoys.
+        let cut_off = format!(
+            "foreach($p in '{0}','{1}'){{ $a=New-Object Security.AccessControl.FileSecurity; $a.SetAuditRuleProtection($true,$false); [IO.File]::SetAccessControl($p,$a) }}",
+            file.parent().unwrap().display(),
+            file.display()
+        );
+        let shell = |script: &str| {
+            Command::new("powershell.exe")
+                .creation_flags(0x0800_0000)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .status()
+                .unwrap()
+        };
+        shell(&cut_off);
+
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.response_mode = crate::config::ResponseMode::Alert;
+        cfg.log_file = base.join("test.log");
+        let targets = WatchedTargets {
+            canary_root: clean_win_path(&decoys),
+            canary_files: vec![clean_win_path(&file)],
+            protected_groups: Vec::new(),
+        };
+        let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
+        // The machine's own documents decoys are not part of this test.
+        watcher.audited.retain(|a| a.dir == targets.canary_root);
+        let mut r = IncidentResponder::new(None);
+        let start = Instant::now();
+        while !watcher.covers_everything() && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+            watcher.poll_security_events(&cfg, &mut r);
+        }
+        println!("confirmed: {} after {:?}", watcher.covers_everything(), start.elapsed());
+        let confirmed = watcher.covers_everything();
+
+        shell(&format!("[void][IO.File]::ReadAllBytes('{}')", file.display()));
+        let start = Instant::now();
+        let mut hits = 0;
+        while hits == 0 && start.elapsed() < Duration::from_secs(8) {
+            hits += watcher.poll_security_events(&cfg, &mut r);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("hits: {hits} after {:?}", start.elapsed());
+        watcher.shut_down();
+        let left = crate::sacl::read(&file).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(confirmed);
+        assert_eq!(hits, 1);
+        assert!(!left.contains('('), "{left}");
     }
 }

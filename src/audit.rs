@@ -1,7 +1,9 @@
 //! Windows file auditing: switching it on for the guarded folders and putting it back afterwards.
 
+use crate::sacl::{self, Added};
 use crate::storage::write_atomic;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -58,27 +60,21 @@ impl AuditSwitch {
         let recorded = self.undo.dirs.clone();
         self.undo.dirs.extend(dirs.iter().filter(|d| !recorded.contains(d)).cloned());
         self.save();
-        let results = change_rules(dirs, true);
+        let results: Vec<_> = dirs.iter().map(|dir| sacl::add_rule(dir)).collect();
         // Somebody else's rule was there already: not ours to remove later.
-        let foreign: Vec<&PathBuf> = dirs
-            .iter()
-            .zip(&results)
-            .filter(|(dir, result)| **result == RuleChange::AlreadyThere && !recorded.contains(dir))
-            .map(|(dir, _)| dir)
-            .collect();
-        if !foreign.is_empty() {
-            self.undo.dirs.retain(|d| !foreign.contains(&d));
-            self.save();
-        }
-        results.iter().map(|result| *result != RuleChange::Failed).collect()
+        let foreign = |dir: &PathBuf| {
+            !recorded.contains(dir)
+                && dirs.iter().zip(&results).any(|(d, r)| d == dir && matches!(r, Ok(Added::AlreadyThere)))
+        };
+        self.undo.dirs.retain(|dir| !foreign(dir));
+        self.save();
+        results.iter().map(|result| result.is_ok()).collect()
     }
 
     pub fn remove_rules(&mut self, dirs: &[PathBuf]) {
         // A deleted folder took its rule along.
-        let present: Vec<PathBuf> = dirs.iter().filter(|d| d.exists()).cloned().collect();
-        let done = change_rules(&present, false);
         let failed: Vec<&PathBuf> =
-            present.iter().zip(done).filter(|(_, result)| *result == RuleChange::Failed).map(|(dir, _)| dir).collect();
+            dirs.iter().filter(|dir| dir.exists() && sacl::remove_rule(dir).is_err()).collect();
         self.undo.dirs.retain(|d| !dirs.contains(d) || failed.contains(&d));
         self.save();
     }
@@ -122,97 +118,63 @@ fn set_policy(on: bool) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RuleChange {
-    Done,
-    AlreadyThere,
-    Failed,
-}
-
-/// Adds or removes "log every read by anyone", leaving other rules and permissions alone.
-fn change_rules(dirs: &[PathBuf], add: bool) -> Vec<RuleChange> {
-    if dirs.is_empty() {
-        return Vec::new();
+/// Makes sure that reads of these files in `dir` are logged, including files and subfolders that do
+/// not take over the rule by themselves.
+pub fn cover_files(dir: &Path, files: &[PathBuf]) -> bool {
+    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut all = true;
+    for file in files {
+        let mut chain: Vec<&Path> =
+            file.ancestors().take_while(|p| *p != dir && p.starts_with(dir)).collect();
+        chain.reverse();
+        for path in chain {
+            if seen.insert(path) && !sacl::ensure_covered(path).unwrap_or(false) {
+                // Files come and go; one that is gone needs no cover.
+                all &= !path.exists();
+            }
+        }
     }
-    let list: Vec<String> =
-        dirs.iter().map(|d| format!("'{}'", d.to_string_lossy().replace('\'', "''"))).collect();
-    let change = if add {
-        "$had = @($acl.GetAuditRules($true, $false, $sid.GetType()) | Where-Object { \
-         $_.IdentityReference -eq $sid -and ($_.AuditFlags -band 1) -and \
-         ($_.FileSystemRights -band 1) -and $_.InheritanceFlags -eq 3 -and $_.PropagationFlags -eq 0 }).Count; \
-         if ($had) { 'had'; continue }; $acl.AddAuditRule($rule)"
-    } else {
-        "[void]$acl.RemoveAuditRule($rule)"
-    };
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0'); \
-         $rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, 'ReadData', 'ContainerInherit,ObjectInherit', 'None', 'Success'); \
-         foreach ($p in @({})) {{ try {{ \
-         $acl = [System.IO.Directory]::GetAccessControl($p, 'Audit'); \
-         {change}; \
-         [System.IO.Directory]::SetAccessControl($p, $acl); 'ok' }} catch {{ 'fail' }} }}",
-        list.join(",")
-    );
-    let output = Command::new("powershell.exe")
-        .creation_flags(0x0800_0000)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    let mut lines = output.lines().map(|line| match line.trim() {
-        "ok" => RuleChange::Done,
-        "had" => RuleChange::AlreadyThere,
-        _ => RuleChange::Failed,
-    });
-    dirs.iter().map(|_| lines.next().unwrap_or(RuleChange::Failed)).collect()
+    all
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rule_count(dir: &Path) -> String {
-        let script = format!(
-            "@([System.IO.Directory]::GetAccessControl('{}', 'Audit').GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier])).Count",
-            dir.to_string_lossy().replace('\'', "''")
-        );
-        let out = Command::new("powershell.exe")
-            .creation_flags(0x0800_0000)
-            .args(["-NoProfile", "-Command", &script])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     #[test]
     #[ignore = "needs admin rights; briefly changes the audit policy and puts it back"]
     fn auditing_is_put_back_after_a_restart() {
         let dir = std::env::temp_dir().join(format!("vigil-audit-{}", std::process::id()));
         let guarded = dir.join("it's guarded");
-        fs::create_dir_all(&guarded).unwrap();
+        let file = guarded.join("sub").join("key");
+        fs::create_dir_all(guarded.join("sub")).unwrap();
+        fs::write(&file, "a").unwrap();
         let before = file_audit_enabled().expect("run as administrator");
+        assert!(sacl::enable_privilege());
 
         let mut audit = AuditSwitch::open(&dir);
         assert!(audit.enable_policy());
         assert_eq!(audit.add_rules(&[guarded.clone()]), [true]);
         assert_eq!(file_audit_enabled(), Some(true));
-        assert_eq!(rule_count(&guarded), "1");
+        assert!(cover_files(&guarded, &[file.clone()]));
+        assert!(sacl::read(&file).unwrap().contains(";WD)"));
 
         // As if Vigil had crashed here: a new run must still know the original state.
         let mut audit = AuditSwitch::open(&dir);
         assert!(audit.enable_policy());
         audit.restore();
         assert_eq!(file_audit_enabled(), Some(before));
-        assert_eq!(rule_count(&guarded), "0");
+        for path in [&guarded, &file] {
+            assert!(!sacl::read(path).unwrap().contains('('), "{path:?}");
+        }
         assert!(!dir.join("audit-restore.toml").exists());
 
         // A rule that was there before Vigil stays.
-        assert!(change_rules(&[guarded.clone()], true) == [RuleChange::Done]);
+        assert_eq!(sacl::add_rule(&guarded).unwrap(), Added::New);
         let mut audit = AuditSwitch::open(&dir);
         assert_eq!(audit.add_rules(&[guarded.clone()]), [true]);
         audit.restore();
-        assert_eq!(rule_count(&guarded), "1");
+        assert!(sacl::read(&guarded).unwrap().contains(";WD)"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

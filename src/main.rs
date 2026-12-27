@@ -10,6 +10,7 @@ mod gui;
 mod incidents;
 mod monitor;
 mod responder;
+mod sacl;
 mod state;
 mod storage;
 mod tray;
@@ -264,12 +265,9 @@ fn show_error(text: &str) {
 fn run_protection_worker(ctx: Arc<AppContext>) {
     let mut responder = IncidentResponder::new(Some(Arc::clone(&ctx)));
 
-    let (init_cfg, init_root) = {
-        let c = ctx.config.read().unwrap().clone();
-        let r = ctx.targets.read().unwrap().canary_root.clone();
-        (c, r)
-    };
-    let mut kernel_audit = KernelAuditWatcher::initialize(&init_cfg, &init_root, &ctx.base_dir);
+    let init_cfg = ctx.config.read().unwrap().clone();
+    let init_targets = ctx.targets.read().unwrap().clone();
+    let mut kernel_audit = KernelAuditWatcher::initialize(&init_cfg, &init_targets, &ctx.base_dir);
     let mut audit_wanted = init_cfg.use_kernel_audit_when_elevated;
     ctx.kernel_audit_active
         .store(kernel_audit.is_active(), Ordering::Relaxed);
@@ -290,8 +288,8 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         if current_cfg.use_kernel_audit_when_elevated != audit_wanted {
             audit_wanted = current_cfg.use_kernel_audit_when_elevated;
             kernel_audit.shut_down();
-            let root = ctx.targets.read().unwrap().canary_root.clone();
-            kernel_audit = KernelAuditWatcher::initialize(&current_cfg, &root, &ctx.base_dir);
+            let targets = ctx.targets.read().unwrap().clone();
+            kernel_audit = KernelAuditWatcher::initialize(&current_cfg, &targets, &ctx.base_dir);
             ctx.kernel_audit_active
                 .store(kernel_audit.is_active(), Ordering::Relaxed);
         }
@@ -300,14 +298,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 last_file_list = Some(Instant::now());
                 ctx.refresh_protected_files();
             }
-            let (canary_root, canary_files, protected_groups) = {
-                let t = ctx.targets.read().unwrap();
-                (
-                    t.canary_root.clone(),
-                    t.canary_files.clone(),
-                    t.protected_groups.clone(),
-                )
-            };
+            let targets = ctx.targets.read().unwrap().clone();
 
             let use_audit =
                 kernel_audit.is_active() && current_cfg.use_kernel_audit_when_elevated;
@@ -321,15 +312,15 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 }
                 poll_open_files(
                     &current_cfg,
-                    &canary_files,
-                    &protected_groups,
+                    &targets.canary_files,
+                    &targets.protected_groups,
                     &mut responder,
                     check_apps,
                 );
             }
 
             if use_audit {
-                kernel_audit.sync_watched_prefixes(&current_cfg, &canary_root);
+                kernel_audit.sync_watched_prefixes(&current_cfg, &targets);
                 kernel_audit.poll_security_events(&current_cfg, &mut responder);
             }
         }
