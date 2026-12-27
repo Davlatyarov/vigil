@@ -1,0 +1,11 @@
+# Build output
+/target/
+/dist/
+
+# Machine-specific settings and logs (contain personal paths)
+/config.toml
+/incidents.toml
+/canary_incidents.log
+
+# Decoys are generated at start-up. Reading them triggers FalconGuard.
+/canary_decoys/

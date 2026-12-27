@@ -1,0 +1,253 @@
+use crate::autostart::{is_autostart_enabled, set_autostart};
+use crate::canary::{deploy_and_collect_targets, WatchedTargets};
+use crate::clipper::ClipperShield;
+use crate::config::GuardConfig;
+use crate::incidents::IncidentStore;
+use crate::monitor::is_process_elevated;
+use crate::tray::send_tray_notification;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::{FALSE, HWND};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    LoadIconW, LoadImageW, SetForegroundWindow, ShowWindow, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, SW_RESTORE, SW_SHOWNORMAL,
+};
+
+pub struct AppContext {
+    pub running: AtomicBool,
+    pub base_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: RwLock<GuardConfig>,
+    pub targets: RwLock<WatchedTargets>,
+    pub incidents: Mutex<IncidentStore>,
+    pub clipper: Arc<ClipperShield>,
+    pub tray_hwnd: AtomicIsize,
+    pub gui_hwnd: AtomicIsize,
+    pub selected_incident_id: AtomicU64,
+    pub first_close_notified: AtomicBool,
+    pub start_instant: Instant,
+    pub is_elevated: bool,
+    pub kernel_audit_active: AtomicBool,
+}
+
+impl AppContext {
+    pub fn new(
+        base_dir: PathBuf,
+        config_path: PathBuf,
+        cfg: GuardConfig,
+        targets: WatchedTargets,
+    ) -> Arc<Self> {
+        let incidents_path = cfg.resolved_incidents_file(&base_dir);
+        let store = IncidentStore::load(&incidents_path);
+        let first_id = store.records.first().map(|r| r.id).unwrap_or(0);
+
+        Arc::new(Self {
+            running: AtomicBool::new(true),
+            base_dir,
+            config_path,
+            config: RwLock::new(cfg),
+            targets: RwLock::new(targets),
+            incidents: Mutex::new(store),
+            clipper: Arc::new(ClipperShield::new()),
+            tray_hwnd: AtomicIsize::new(0),
+            gui_hwnd: AtomicIsize::new(0),
+            selected_incident_id: AtomicU64::new(first_id),
+            first_close_notified: AtomicBool::new(false),
+            start_instant: Instant::now(),
+            is_elevated: is_process_elevated(),
+            kernel_audit_active: AtomicBool::new(false),
+        })
+    }
+
+    pub fn update_config<F: FnOnce(&mut GuardConfig)>(&self, mutator: F) {
+        let updated_cfg = {
+            let mut guard = self.config.write().unwrap();
+            mutator(&mut guard);
+            let _ = guard.save(&self.config_path);
+            guard.clone()
+        };
+
+        if is_autostart_enabled() {
+            let _ = set_autostart(true, updated_cfg.response_mode);
+        }
+
+        if let Ok(new_targets) = deploy_and_collect_targets(&updated_cfg, &self.base_dir) {
+            if let Ok(mut t_guard) = self.targets.write() {
+                *t_guard = new_targets;
+            }
+        }
+
+        crate::tray::refresh_tray_tooltip(self);
+        self.request_gui_repaint();
+    }
+
+    pub fn request_gui_repaint(&self) {
+        let raw = self.gui_hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                InvalidateRect(raw as HWND, std::ptr::null(), FALSE);
+            }
+        }
+    }
+
+    pub fn show_main_window(&self) {
+        let raw = self.gui_hwnd.load(Ordering::Relaxed);
+        if raw != 0 {
+            let hwnd = raw as HWND;
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOWNORMAL);
+                SetForegroundWindow(hwnd);
+                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+            }
+        }
+    }
+
+    pub fn notify(&self, title: &str, body: &str, is_warning: bool) {
+        let enabled = self
+            .config
+            .read()
+            .map(|c| c.enable_notifications)
+            .unwrap_or(true);
+        if enabled {
+            send_tray_notification(self, title, body, is_warning);
+        }
+    }
+
+    /// Spawns a safe simulated unauthorized reader process against one of the active decoy files
+    /// so the user can test CanaryGuard live from the GUI with one click.
+    pub fn trigger_simulated_attack(self: &Arc<Self>) {
+        // Ensure protection is enabled and at least one decoy exists
+        let decoy_opt = {
+            let targets = self.targets.read().unwrap();
+            targets
+                .canary_files
+                .iter()
+                .find(|p| p.to_string_lossy().contains("Telegram_Profile_Decoy"))
+                .or_else(|| targets.canary_files.first())
+                .cloned()
+        };
+
+        let Some(decoy_file) = decoy_opt else {
+            send_tray_notification(
+                self,
+                "Нет активных приманок",
+                "Включите хотя бы одну категорию приманок на вкладке «Ловушки и Telegram».",
+                true,
+            );
+            return;
+        };
+
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let escaped = decoy_file.to_string_lossy().replace('\'', "''");
+            let ps_cmd = format!(
+                "$fs = [System.IO.File]::Open('{escaped}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); \
+                 Start-Sleep -Seconds 6; \
+                 $fs.Close()"
+            );
+
+            let _ = Command::new("powershell.exe")
+                .creation_flags(0x0800_0000)
+                .args([
+                    "-WindowStyle",
+                    "Hidden",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &ps_cmd,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        });
+    }
+
+    /// Relaunches CanaryGuard with Administrator rights via Windows UAC (`runas`) to enable NTFS Kernel Audit.
+    pub fn relaunch_as_admin(&self) {
+        if let Ok(exe) = std::env::current_exe() {
+            let clean_exe = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+            unsafe {
+                let verb = wide_null("runas");
+                let file = wide_null(&clean_exe);
+                let dir = wide_null(&self.base_dir.to_string_lossy());
+                // Pass `--elevated-relaunch` so the new instance waits briefly for the old mutex to close
+                let params = wide_null("--elevated-relaunch");
+                let res = ShellExecuteW(
+                    self.gui_hwnd.load(Ordering::Relaxed) as HWND,
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    dir.as_ptr(),
+                    SW_SHOWNORMAL,
+                ) as isize;
+
+                // ShellExecuteW returns > 32 on success
+                if res > 32 {
+                    self.running.store(false, Ordering::SeqCst);
+                    let gui = self.gui_hwnd.load(Ordering::Relaxed);
+                    if gui != 0 {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            gui as HWND,
+                            windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                            999, // force exit code
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads the embedded brand icon (`RT_GROUP_ICON` ID = 1) from our own PE executable resources.
+pub fn load_brand_icon(size: i32) -> HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let handle = LoadImageW(
+            hinst,
+            1usize as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            if size == 0 {
+                LR_DEFAULTSIZE | LR_SHARED
+            } else {
+                LR_SHARED
+            },
+        );
+        if !handle.is_null() {
+            handle as HICON
+        } else {
+            let fallback = LoadIconW(hinst, 1usize as *const u16);
+            if !fallback.is_null() {
+                fallback
+            } else {
+                LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+            }
+        }
+    }
+}
+
+pub fn reveal_in_explorer(file_path: &str) {
+    let _ = Command::new("explorer.exe")
+        .arg(format!("/select,\"{}\"", file_path))
+        .spawn();
+}
+
+pub fn open_folder_in_explorer(folder_path: &std::path::Path) {
+    let _ = Command::new("explorer.exe").arg(folder_path).spawn();
+}
+
+pub fn wide_null(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
