@@ -7,5 +7,5 @@
 /incidents.toml
 /canary_incidents.log
 
-# Decoys are generated at start-up. Reading them triggers FalconGuard.
+# Decoys are generated at start-up. Reading them triggers Vigil.
 /canary_decoys/

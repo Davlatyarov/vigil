@@ -128,9 +128,9 @@ impl IncidentResponder {
             let _ = file.write_all(log_line.as_bytes());
         }
 
-        let toast_title = "FALCON GUARD // Угроза нейтрализована!";
+        let toast_title = "Поймана подозрительная программа";
         let toast_body = format!(
-            "Процесс: {proc_short} (PID {pid})\nЦель: {category}\nСтатус: {status_label}"
+            "{proc_short} (PID {pid})\n{category}\n{status_label}"
         );
 
         if let Some(ref c) = self.ctx {
@@ -153,6 +153,20 @@ impl IncidentResponder {
         }
 
         true
+    }
+
+    /// Quick check whether a process holding some watched file has to be looked at closely.
+    /// `check_apps`: also look at programs that are allowed in at least one protected folder.
+    pub fn needs_attribution(&self, cfg: &GuardConfig, pid: u32, check_apps: bool) -> bool {
+        if pid == 0 || pid == 4 || pid == self.self_pid {
+            return false;
+        }
+        let (path, started) = query_process_identity(pid)
+            .unwrap_or_else(|| (format!("<unknown_pid_{}>", pid), 0));
+        let exe_lower = path.to_lowercase();
+        !cfg.is_globally_trusted(&exe_lower)
+            && (check_apps || !cfg.is_allowed_in_some_app(&exe_lower))
+            && !self.already_handled(pid, started, &exe_name_lower(&path))
     }
 
     fn already_handled(&self, pid: u32, started: u64, exe_name: &str) -> bool {
@@ -350,7 +364,7 @@ mod tests {
     #[test]
     fn late_audit_event_does_not_touch_the_new_owner_of_the_pid() {
         let mut child = spawn_idle_child();
-        let dir = std::env::temp_dir().join(format!("falcon-test-{}", child.id()));
+        let dir = std::env::temp_dir().join(format!("vigil-test-{}", child.id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = GuardConfig::bare_for_tests();
         cfg.response_mode = ResponseMode::Terminate;

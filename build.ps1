@@ -1,8 +1,8 @@
-﻿# Скрипт сборки FalconGuard (Neo-Pixel Edition)
+﻿# Скрипт сборки Vigil
 $ErrorActionPreference = "Stop"
 
 $shortHome = (cmd /c "for %I in (""$env:USERPROFILE"") do @echo %~sI").Trim()
-$asciiTmp = "C:\Users\Public\falcon-tmp"
+$asciiTmp = "C:\Users\Public\vigil-tmp"
 $asciiTarget = "C:\Users\Public\canary-guard-target"
 
 New-Item -ItemType Directory -Force -Path $asciiTmp | Out-Null
@@ -23,19 +23,19 @@ try {
 
     $outDir = Join-Path $PSScriptRoot "target\release"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    $dstExe = Join-Path $outDir "FalconGuard.exe"
-    $prevExe = Join-Path $outDir "FalconGuard.prev.exe"
+    $dstExe = Join-Path $outDir "Vigil.exe"
+    $prevExe = Join-Path $outDir "Vigil.prev.exe"
     Remove-Item $prevExe -Force -ErrorAction SilentlyContinue
     if (Test-Path $dstExe) {
         try {
-            Copy-Item "$asciiTarget\release\FalconGuard.exe" $dstExe -Force -ErrorAction Stop
+            Copy-Item "$asciiTarget\release\Vigil.exe" $dstExe -Force -ErrorAction Stop
         } catch {
             # Running elevated instance holds file read lock -> NTFS allows renaming an executing .exe!
             Move-Item $dstExe $prevExe -Force
-            Copy-Item "$asciiTarget\release\FalconGuard.exe" $dstExe -Force
+            Copy-Item "$asciiTarget\release\Vigil.exe" $dstExe -Force
         }
     } else {
-        Copy-Item "$asciiTarget\release\FalconGuard.exe" $dstExe -Force
+        Copy-Item "$asciiTarget\release\Vigil.exe" $dstExe -Force
     }
     Write-Host "[+] Готово: $dstExe" -ForegroundColor Green
 } finally {

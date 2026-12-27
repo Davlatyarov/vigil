@@ -1,11 +1,11 @@
 [package]
-name = "falcon-guard"
+name = "vigil"
 version = "2.0.0"
 edition = "2021"
-description = "FalconGuard — Neo-Pixel Anti-Stealer & Session Shield for Windows"
+description = "Vigil: protects sessions, passwords and the clipboard on Windows"
 
 [[bin]]
-name = "FalconGuard"
+name = "Vigil"
 path = "src/main.rs"
 
 [dependencies]
@@ -16,6 +16,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",

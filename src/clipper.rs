@@ -61,7 +61,7 @@ impl ClipperShield {
                 active_bait: None,
                 bait_caught: false,
                 last_alert_at: None,
-                last_status_note: "Ожидание копирования крипто-адресов / seed-фраз".to_string(),
+                last_status_note: "Всё спокойно, подмены не было".to_string(),
             }),
         }
     }
@@ -118,7 +118,7 @@ impl ClipperShield {
                 if trimmed != bait_addr && (owner_pid != fg_pid || detect_crypto_kind(trimmed).is_some()) {
                     st.bait_caught = true;
                     st.last_status_note = format!(
-                        "ПЕРЕХВАТ НА ПРИМАНКЕ ({bait_kind})! Подмена на: {}",
+                        "Подмена поймана на приманке ({bait_kind}). Чужой адрес: {}",
                         abbreviate_secret(trimmed)
                     );
                     hijacked_restore = Some((
@@ -184,7 +184,7 @@ impl ClipperShield {
                         st.last_alert_at = Some(Instant::now());
                         st.self_written_text = Some(restore_addr.clone());
                         st.last_status_note = format!(
-                            "АТАКА ОТРАЖЕНА ({orig_kind})! Ваш адрес сохранён, подмена заблокирована."
+                            "Подмена остановлена ({orig_kind}), ваш адрес возвращён"
                         );
                         if !recently_alerted {
                             hijacked_restore =
@@ -243,7 +243,7 @@ impl ClipperShield {
                 Ok(snapshot) => snapshot,
                 Err(reason) => {
                     shield.finish_probe(&ctx, &format!("Проверка не запущена: {reason}"));
-                    ctx.notify("FALCON GUARD // ПРОВЕРКА НЕ ЗАПУЩЕНА", &reason, false);
+                    ctx.notify("Проверка не запущена", &reason, false);
                     return;
                 }
             };
@@ -252,7 +252,7 @@ impl ClipperShield {
                 let mut st = shield.inner.lock().unwrap();
                 st.bait_caught = false;
                 st.last_status_note =
-                    "Сканирование буфера приманками (USDT / ETH / BTC)...".to_string();
+                    "Идёт проверка приманками USDT, ETH и BTC".to_string();
             }
             ctx.request_gui_repaint();
 
@@ -319,7 +319,7 @@ impl ClipperShield {
             let (note, title, body) = if !restored {
                 (
                     "Не удалось вернуть буфер обмена: он занят другой программой.",
-                    "FALCON GUARD // БУФЕР НЕ ВОССТАНОВЛЕН",
+                    "Буфер обмена не восстановлен",
                     "Буфер обмена занят другой программой. Скопируйте данные заново.",
                 )
             } else if caught {
@@ -330,20 +330,20 @@ impl ClipperShield {
             } else if user_copied {
                 (
                     "Проверка прервана: вы скопировали новые данные, они сохранены.",
-                    "FALCON GUARD // ПРОВЕРКА ПРЕРВАНА",
+                    "Проверка прервана",
                     "Во время проверки вы скопировали новые данные. Они сохранены, запустите проверку ещё раз.",
                 )
             } else if write_failed {
                 (
                     "Проверка не завершена: буфер обмена занят другой программой.",
-                    "FALCON GUARD // ПРОВЕРКА НЕ ЗАВЕРШЕНА",
+                    "Проверка не завершена",
                     "Буфер обмена занят другой программой. Попробуйте ещё раз.",
                 )
             } else {
                 (
-                    "Проверка завершена: скрытых клипперов в системе не обнаружено!",
-                    "FALCON GUARD // БУФЕР ЧИСТ",
-                    "Проверка приманками BTC / ETH / USDT завершена — скрытых клипперов не обнаружено.",
+                    "Проверка завершена, подмены не обнаружено",
+                    "Подмены не обнаружено",
+                    "Приманки BTC, ETH и USDT остались на месте.",
                 )
             };
             shield.finish_probe(&ctx, note);
@@ -360,7 +360,7 @@ impl ClipperShield {
     /// Safe Live Clipper Attack Demo:
     /// 1. Arms clipboard with a demo user ETH wallet `0x1111...AAAA`.
     /// 2. Spawns a background PowerShell process that attempts to overwrite it with `0xDEAD...BEEF`.
-    /// 3. FalconGuard catches & terminates the clipper and restores `0x1111...AAAA` automatically!
+    /// 3. Vigil catches & terminates the clipper and restores `0x1111...AAAA` automatically!
     pub fn trigger_simulated_clipper_attack(&self, ctx: &Arc<AppContext>) {
         let demo_user_wallet = "0x111122223333444455556666777788889999AAAA";
         let tray = ctx.tray_hwnd.load(Ordering::Relaxed) as HWND;
@@ -384,7 +384,7 @@ impl ClipperShield {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(280));
             // Simulated background clipper using WinForms Clipboard (sets real HWND owner on its PID)
-            // and staying alive briefly so FalconGuard can inspect and terminate its process!
+            // and staying alive briefly so Vigil can inspect and terminate its process!
             let ps_clipper = "Add-Type -AssemblyName System.Windows.Forms; \
                               [System.Windows.Forms.Clipboard]::SetText('0xDEAD00009999888877776666555544443333BEEF'); \
                               Start-Sleep -Seconds 6";
@@ -434,16 +434,16 @@ fn record_and_neutralize_clipper(
     };
 
     let category = if from_bait {
-        format!("Anti-Clipper: Ловушка ({crypto_kind})")
+        format!("Буфер обмена, приманка ({crypto_kind})")
     } else {
-        format!("Anti-Clipper: Защита {crypto_kind}")
+        format!("Буфер обмена, {crypto_kind}")
     };
 
     let target_desc = if from_bait {
-        format!("Подмена приманки на кошелёк хакера: {attacker_wallet}")
+        format!("Приманку заменили на чужой адрес: {attacker_wallet}")
     } else {
         format!(
-            "Попытка подмены на: {} (Ваш адрес восстановлен!)",
+            "Ваш адрес заменили на {}, он возвращён",
             attacker_wallet
         )
     };
@@ -486,9 +486,9 @@ fn record_and_neutralize_clipper(
 
     crate::tray::refresh_tray_tooltip(ctx);
     ctx.notify(
-        "FALCON GUARD // ПЕРЕХВАЧЕН КЛИППЕР!",
+        "Остановлена подмена адреса кошелька",
         &format!(
-            "Процесс: {proc_short} (PID {pid})\nХакерский адрес: {}\nВаш адрес защищён! Статус: {status_label}",
+            "Процесс: {proc_short} (PID {pid})\nЧужой адрес: {}\n{status_label}",
             abbreviate_secret(attacker_wallet)
         ),
         true,

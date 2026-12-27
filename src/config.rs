@@ -23,6 +23,19 @@ pub struct ProtectedAppRule {
     pub allowed_executables: Vec<String>,
 }
 
+impl ProtectedAppRule {
+    fn allows(&self, exe_path_lower: &str) -> bool {
+        self.allowed_executables.iter().any(|allowed| {
+            let a = allowed.to_lowercase();
+            if a.ends_with('\\') {
+                exe_path_lower.starts_with(&a)
+            } else {
+                exe_path_lower.contains(&a)
+            }
+        })
+    }
+}
+
 fn default_category() -> String {
     "Приложения".to_string()
 }
@@ -653,14 +666,8 @@ impl GuardConfig {
         }
     }
 
-    pub fn active_protected_apps_count(&self) -> usize {
-        self.protected_apps
-            .iter()
-            .filter(|r| r.enabled && r.directory.exists())
-            .count()
-    }
-
-    pub fn is_process_allowed(&self, exe_path_lower: &str, accessed_path: &Path) -> bool {
+    /// Trusted for every folder: system processes and the user's whitelist.
+    pub fn is_globally_trusted(&self, exe_path_lower: &str) -> bool {
         for trusted in &self.trusted_system_paths {
             let t = trusted.to_lowercase();
             if t.ends_with('\\') {
@@ -683,6 +690,20 @@ impl GuardConfig {
             }
         }
 
+        false
+    }
+
+    /// Allowed in at least one protected folder, not necessarily in the accessed one.
+    pub fn is_allowed_in_some_app(&self, exe_path_lower: &str) -> bool {
+        self.protected_apps
+            .iter()
+            .any(|rule| rule.enabled && rule.allows(exe_path_lower))
+    }
+
+    pub fn is_process_allowed(&self, exe_path_lower: &str, accessed_path: &Path) -> bool {
+        if self.is_globally_trusted(exe_path_lower) {
+            return true;
+        }
         let accessed_lower = normalize_path_key(accessed_path);
         for rule in &self.protected_apps {
             if !rule.enabled {
@@ -690,17 +711,7 @@ impl GuardConfig {
             }
             let rule_dir_lower = normalize_path_key(&rule.directory);
             if !rule_dir_lower.is_empty() && accessed_lower.starts_with(&rule_dir_lower) {
-                for allowed in &rule.allowed_executables {
-                    let a = allowed.to_lowercase();
-                    if a.ends_with('\\') {
-                        if exe_path_lower.starts_with(&a) {
-                            return true;
-                        }
-                    } else if exe_path_lower == a || exe_path_lower.contains(&a) {
-                        return true;
-                    }
-                }
-                return false;
+                return rule.allows(exe_path_lower);
             }
         }
 

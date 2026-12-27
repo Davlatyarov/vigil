@@ -1,4 +1,4 @@
-use crate::canary::is_sensitive_protected_file;
+use crate::canary::{documents_decoy_dir, is_sensitive_protected_file};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
 use crate::state::wide_null;
@@ -6,7 +6,9 @@ use std::mem::zeroed;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, FALSE, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_MORE_DATA, ERROR_SUCCESS, FALSE, HANDLE, TRUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
@@ -15,11 +17,21 @@ use windows_sys::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
     RM_PROCESS_INFO,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+};
 
 // Native wevtapi.dll function signatures (zero child-process spawning, zero memory spikes!)
-type EvtQueryFn =
-    unsafe extern "system" fn(HANDLE, *const u16, *const u16, u32) -> HANDLE;
+type EvtSubscribeFn = unsafe extern "system" fn(
+    HANDLE,
+    HANDLE,
+    *const u16,
+    *const u16,
+    HANDLE,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    u32,
+) -> HANDLE;
 type EvtNextFn =
     unsafe extern "system" fn(HANDLE, u32, *mut HANDLE, u32, u32, *mut u32) -> i32;
 type EvtRenderFn = unsafe extern "system" fn(
@@ -33,13 +45,11 @@ type EvtRenderFn = unsafe extern "system" fn(
 ) -> i32;
 type EvtCloseFn = unsafe extern "system" fn(HANDLE) -> i32;
 
-const EVT_QUERY_CHANNEL_PATH: u32 = 0x1;
-const EVT_QUERY_FORWARD_DIRECTION: u32 = 0x100;
-const EVT_QUERY_REVERSE_DIRECTION: u32 = 0x200;
+const EVT_SUBSCRIBE_TO_FUTURE_EVENTS: u32 = 1;
 const EVT_RENDER_EVENT_XML: u32 = 1;
 
 struct NativeWevtApi {
-    evt_query: EvtQueryFn,
+    evt_subscribe: EvtSubscribeFn,
     evt_next: EvtNextFn,
     evt_render: EvtRenderFn,
     evt_close: EvtCloseFn,
@@ -52,12 +62,12 @@ impl NativeWevtApi {
             if dll.is_null() {
                 return None;
             }
-            let q = GetProcAddress(dll, b"EvtQuery\0".as_ptr())?;
+            let q = GetProcAddress(dll, b"EvtSubscribe\0".as_ptr())?;
             let n = GetProcAddress(dll, b"EvtNext\0".as_ptr())?;
             let r = GetProcAddress(dll, b"EvtRender\0".as_ptr())?;
             let c = GetProcAddress(dll, b"EvtClose\0".as_ptr())?;
             Some(Self {
-                evt_query: std::mem::transmute(q),
+                evt_subscribe: std::mem::transmute(q),
                 evt_next: std::mem::transmute(n),
                 evt_render: std::mem::transmute(r),
                 evt_close: std::mem::transmute(c),
@@ -86,7 +96,9 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-pub fn find_processes_locking_files(files: &[PathBuf]) -> Vec<u32> {
+/// PIDs that have any of `files` open. One call costs about 18 ms of CPU however many files are
+/// passed, so pass them all at once.
+pub fn find_file_users(files: &[PathBuf]) -> Vec<u32> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -155,45 +167,142 @@ pub fn find_processes_locking_files(files: &[PathBuf]) -> Vec<u32> {
     pids
 }
 
-pub fn poll_restart_manager(
+/// Looks for foreign processes among those holding watched files open.
+///
+/// One query over all files answers "is anyone there at all?", which is normally "no". Which file
+/// it is gets resolved only for a process that is not known to be harmless. Programs allowed in
+/// some protected folder (Telegram in its own) are checked for touching another one only when
+/// `check_apps` is set, because they may hold their files open all the time.
+pub fn poll_open_files(
     cfg: &GuardConfig,
     canary_files: &[PathBuf],
     protected_groups: &[(PathBuf, Vec<PathBuf>)],
     responder: &mut IncidentResponder,
+    check_apps: bool,
 ) -> usize {
-    let mut incidents = 0;
-
-    let canary_lockers = find_processes_locking_files(canary_files);
-    for pid in canary_lockers {
-        let exact_file = canary_files
-            .iter()
-            .find(|single| find_processes_locking_files(std::slice::from_ref(single)).contains(&pid))
-            .cloned()
-            .unwrap_or_else(|| cfg.canary_dir.clone());
-
-        if responder.evaluate_and_respond(cfg, pid, None, &exact_file, "RestartManager", false) {
-            incidents += 1;
-        }
+    let all_files: Vec<PathBuf> = canary_files
+        .iter()
+        .chain(protected_groups.iter().flat_map(|(_, files)| files))
+        .cloned()
+        .collect();
+    let pids = find_file_users(&all_files);
+    if !pids
+        .iter()
+        .any(|&pid| responder.needs_attribution(cfg, pid, check_apps))
+    {
+        return 0;
     }
 
+    let mut incidents = 0;
+    for file in canary_files {
+        for pid in find_file_users(std::slice::from_ref(file)) {
+            if responder.evaluate_and_respond(cfg, pid, None, file, "RestartManager", false) {
+                incidents += 1;
+            }
+        }
+    }
     for (rule_dir, files) in protected_groups {
-        let lockers = find_processes_locking_files(files);
-        for pid in lockers {
+        for pid in find_file_users(files) {
             if responder.evaluate_and_respond(cfg, pid, None, rule_dir, "ProtectedAppGuard", true) {
                 incidents += 1;
             }
         }
     }
-
     incidents
+}
+
+/// Pull subscription: Windows signals an event when something arrives, so an idle check costs
+/// one wait call instead of a scan of the Security log.
+struct EventSubscription {
+    handle: HANDLE,
+    signal: HANDLE,
+}
+
+impl EventSubscription {
+    fn open(api: &NativeWevtApi, channel: &str, xpath: &str) -> Option<Self> {
+        unsafe {
+            // Manual reset, initially signalled.
+            let signal = CreateEventW(std::ptr::null(), TRUE, TRUE, std::ptr::null());
+            if signal.is_null() {
+                return None;
+            }
+            let handle = (api.evt_subscribe)(
+                std::ptr::null_mut(),
+                signal,
+                wide_null(channel).as_ptr(),
+                wide_null(xpath).as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                EVT_SUBSCRIBE_TO_FUTURE_EVENTS,
+            );
+            if handle.is_null() {
+                CloseHandle(signal);
+                return None;
+            }
+            Some(Self { handle, signal })
+        }
+    }
+
+    /// XML of all events that arrived since the last call.
+    fn drain(&self, api: &NativeWevtApi, buf: &mut Vec<u16>) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            if WaitForSingleObject(self.signal, 0) != WAIT_OBJECT_0 {
+                return out;
+            }
+            // Reset before reading: an event arriving meanwhile signals again.
+            ResetEvent(self.signal);
+            let mut events: [HANDLE; 16] = [std::ptr::null_mut(); 16];
+            loop {
+                let mut returned: u32 = 0;
+                let ok = (api.evt_next)(
+                    self.handle,
+                    events.len() as u32,
+                    events.as_mut_ptr(),
+                    0,
+                    0,
+                    &mut returned,
+                );
+                if ok == 0 || returned == 0 {
+                    break;
+                }
+                for &event in events.iter().take(returned as usize) {
+                    out.extend(render_event_xml(api, event, buf));
+                    (api.evt_close)(event);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Makes Windows log every read of a file inside `dir`. Needs admin rights.
+fn add_audit_rule(dir: &Path) -> bool {
+    let escaped = dir.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        "$ErrorActionPreference = 'Stop'; $p = '{escaped}'; \
+         $acl = Get-Acl -LiteralPath $p -Audit; \
+         $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0'); \
+         $rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, 'ReadData', 'ContainerInherit,ObjectInherit', 'None', 'Success'); \
+         $acl.SetAuditRule($rule); \
+         Set-Acl -LiteralPath $p -AclObject $acl"
+    );
+    Command::new("powershell.exe")
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Zero-allocation in-process Kernel NTFS Security Audit watcher using `wevtapi.dll`.
 pub struct KernelAuditWatcher {
     enabled: bool,
     api: Option<NativeWevtApi>,
-    last_record_id: u64,
-    canary_prefix_lower: String,
+    subscription: Option<EventSubscription>,
+    /// Folders that already have the audit rule, or where setting it failed (`false`).
+    audited: Vec<(PathBuf, bool)>,
+    canary_prefixes_lower: Vec<String>,
     protected_prefixes_lower: Vec<String>,
     render_buf: Vec<u16>,
 }
@@ -204,8 +313,9 @@ impl KernelAuditWatcher {
             return Self {
                 enabled: false,
                 api: None,
-                last_record_id: 0,
-                canary_prefix_lower: String::new(),
+                subscription: None,
+                audited: Vec::new(),
+                canary_prefixes_lower: Vec::new(),
                 protected_prefixes_lower: Vec::new(),
                 render_buf: Vec::new(),
             };
@@ -215,23 +325,15 @@ impl KernelAuditWatcher {
             return Self {
                 enabled: false,
                 api: None,
-                last_record_id: 0,
-                canary_prefix_lower: String::new(),
+                subscription: None,
+                audited: Vec::new(),
+                canary_prefixes_lower: Vec::new(),
                 protected_prefixes_lower: Vec::new(),
                 render_buf: Vec::new(),
             };
         };
 
-        let mut dirs_to_audit = vec![canary_root.to_path_buf()];
-        let mut protected_prefixes_lower = Vec::new();
-        for rule in &cfg.protected_apps {
-            if rule.enabled && rule.directory.exists() {
-                dirs_to_audit.push(rule.directory.clone());
-                protected_prefixes_lower.push(rule.directory.to_string_lossy().to_lowercase());
-            }
-        }
-
-        let _ = Command::new("auditpol.exe")
+        let audit_on = Command::new("auditpol.exe")
             .creation_flags(0x0800_0000)
             .args([
                 "/set",
@@ -239,51 +341,67 @@ impl KernelAuditWatcher {
                 "/success:enable",
                 "/failure:enable",
             ])
-            .output();
+            .output()
+            .is_ok_and(|out| out.status.success());
 
-        // Audit only FILE ReadData (ObjectInherit + InheritOnly on folders where appropriate -> ObjectInherit)
-        for dir in &dirs_to_audit {
-            let escaped = dir.to_string_lossy().replace('\'', "''");
-            let ps_script = format!(
-                "$p = '{escaped}'; \
-                 $acl = Get-Acl -LiteralPath $p -Audit; \
-                 $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0'); \
-                 $rule = New-Object System.Security.AccessControl.FileSystemAuditRule($sid, 'ReadData', 'ContainerInherit,ObjectInherit', 'None', 'Success'); \
-                 $acl.SetAuditRule($rule); \
-                 Set-Acl -LiteralPath $p -AclObject $acl"
-            );
-            let _ = Command::new("powershell.exe")
-                .creation_flags(0x0800_0000)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                .output();
-        }
+        let subscription =
+            EventSubscription::open(&api, "Security", "*[System[(EventID=4663)]]");
 
-        let mut render_buf = vec![0u16; 8192];
-        let last_record_id =
-            unsafe { fetch_latest_record_id_native(&api, &mut render_buf) }.unwrap_or(0);
-
-        Self {
-            enabled: true,
+        let mut watcher = Self {
+            enabled: audit_on && subscription.is_some(),
             api: Some(api),
-            last_record_id,
-            canary_prefix_lower: canary_root.to_string_lossy().to_lowercase(),
-            protected_prefixes_lower,
-            render_buf,
-        }
+            subscription,
+            audited: Vec::new(),
+            canary_prefixes_lower: Vec::new(),
+            protected_prefixes_lower: Vec::new(),
+            render_buf: vec![0u16; 8192],
+        };
+        watcher.sync_watched_prefixes(cfg, canary_root);
+        watcher
     }
 
     pub fn is_active(&self) -> bool {
         self.enabled
     }
 
+    /// `true` if every watched folder reports reads through the audit log, so that polling is
+    /// only a backstop.
+    pub fn covers_everything(&self) -> bool {
+        self.enabled && self.audited.iter().all(|(_, ok)| *ok)
+    }
+
     pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, canary_root: &Path) {
-        self.canary_prefix_lower = canary_root.to_string_lossy().to_lowercase();
+        let canary_dirs: Vec<PathBuf> = std::iter::once(canary_root.to_path_buf())
+            .chain(documents_decoy_dir())
+            .filter(|dir| dir.exists())
+            .collect();
+        self.canary_prefixes_lower = canary_dirs
+            .iter()
+            .map(|dir| dir.to_string_lossy().to_lowercase())
+            .collect();
         self.protected_prefixes_lower = cfg
             .protected_apps
             .iter()
             .filter(|r| r.enabled && r.directory.exists())
             .map(|r| r.directory.to_string_lossy().to_lowercase())
             .collect();
+
+        if !self.enabled {
+            return;
+        }
+        // Folders switched on later need the audit rule too.
+        let wanted: Vec<PathBuf> = canary_dirs
+            .into_iter()
+            .chain(cfg.protected_apps.iter().filter(|r| r.enabled).map(|r| r.directory.clone()))
+            .filter(|dir| dir.exists())
+            .collect();
+        self.audited.retain(|(dir, _)| wanted.contains(dir));
+        for dir in wanted {
+            if !self.audited.iter().any(|(known, _)| *known == dir) {
+                let ok = add_audit_rule(&dir);
+                self.audited.push((dir, ok));
+            }
+        }
     }
 
     pub fn poll_security_events(
@@ -294,136 +412,59 @@ impl KernelAuditWatcher {
         if !self.enabled {
             return 0;
         }
-        let Some(ref api) = self.api else {
+        let (Some(api), Some(subscription)) = (&self.api, &self.subscription) else {
             return 0;
         };
 
-        let channel = wide_null("Security");
-        let xpath = wide_null(&format!(
-            "*[System[(EventID=4663) and (EventRecordID > {})]]",
-            self.last_record_id
-        ));
-
         let mut incidents = 0;
-
-        unsafe {
-            let hquery = (api.evt_query)(
-                std::ptr::null_mut(),
-                channel.as_ptr(),
-                xpath.as_ptr(),
-                EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FORWARD_DIRECTION,
-            );
-            if hquery.is_null() {
-                return 0;
+        for xml in subscription.drain(api, &mut self.render_buf) {
+            // Must include actual FILE_READ_DATA (0x1), ignoring metadata ReadAttributes (0x80)
+            let access_mask = extract_event_data(&xml, "AccessMask")
+                .and_then(|s| parse_hex_or_dec_u32(&s))
+                .unwrap_or(0);
+            if (access_mask & 0x1) == 0 {
+                continue;
             }
+            let Some(obj_name) = extract_event_data(&xml, "ObjectName") else {
+                continue;
+            };
+            let obj_lower = obj_name.to_lowercase();
+            let obj_path = Path::new(&obj_name);
 
-            let mut events = [std::ptr::null_mut(); 16];
-            loop {
-                let mut returned: u32 = 0;
-                let ok = (api.evt_next)(
-                    hquery,
-                    events.len() as u32,
-                    events.as_mut_ptr(),
-                    0,
-                    0,
-                    &mut returned,
-                );
-                if ok == 0 || returned == 0 {
-                    break;
-                }
+            let is_canary_hit = self
+                .canary_prefixes_lower
+                .iter()
+                .any(|prefix| obj_lower.starts_with(prefix))
+                && obj_path.is_file();
 
-                for &hevt in events.iter().take(returned as usize) {
-                    if hevt.is_null() {
-                        continue;
-                    }
-                    if let Some(xml) = render_event_xml(api, hevt, &mut self.render_buf) {
-                        if let Some(rec_id) =
-                            extract_xml_tag(&xml, "EventRecordID").and_then(|s| s.parse::<u64>().ok())
-                        {
-                            if rec_id > self.last_record_id {
-                                self.last_record_id = rec_id;
-                            }
-                        }
+            let is_protected_hit = !is_canary_hit
+                && self
+                    .protected_prefixes_lower
+                    .iter()
+                    .any(|prefix| obj_lower.starts_with(prefix))
+                && is_sensitive_protected_file(obj_path);
 
-                        // Must include actual FILE_READ_DATA (0x1), ignoring metadata ReadAttributes (0x80)
-                        let access_mask = extract_event_data(&xml, "AccessMask")
-                            .and_then(|s| parse_hex_or_dec_u32(&s))
-                            .unwrap_or(0);
-                        if (access_mask & 0x1) == 0 {
-                            (api.evt_close)(hevt);
-                            continue;
-                        }
+            if is_canary_hit || is_protected_hit {
+                let pid = extract_event_data(&xml, "ProcessId")
+                    .and_then(|s| parse_hex_or_dec_u32(&s))
+                    .unwrap_or(0);
+                let proc_name = extract_event_data(&xml, "ProcessName");
 
-                        if let Some(obj_name) = extract_event_data(&xml, "ObjectName") {
-                            let obj_lower = obj_name.to_lowercase();
-                            let obj_path = Path::new(&obj_name);
-
-                            let is_canary_hit = !self.canary_prefix_lower.is_empty()
-                                && obj_lower.starts_with(&self.canary_prefix_lower)
-                                && obj_path.is_file();
-
-                            let is_protected_hit = !is_canary_hit
-                                && self
-                                    .protected_prefixes_lower
-                                    .iter()
-                                    .any(|prefix| obj_lower.starts_with(prefix))
-                                && is_sensitive_protected_file(obj_path);
-
-                            if is_canary_hit || is_protected_hit {
-                                let pid = extract_event_data(&xml, "ProcessId")
-                                    .and_then(|s| parse_hex_or_dec_u32(&s))
-                                    .unwrap_or(0);
-                                let proc_name = extract_event_data(&xml, "ProcessName");
-
-                                if responder.evaluate_and_respond(
-                                    cfg,
-                                    pid,
-                                    proc_name.as_deref(),
-                                    obj_path,
-                                    "KernelAudit4663",
-                                    is_protected_hit,
-                                ) {
-                                    incidents += 1;
-                                }
-                            }
-                        }
-                    }
-                    (api.evt_close)(hevt);
+                if responder.evaluate_and_respond(
+                    cfg,
+                    pid,
+                    proc_name.as_deref(),
+                    obj_path,
+                    "KernelAudit4663",
+                    is_protected_hit,
+                ) {
+                    incidents += 1;
                 }
             }
-
-            (api.evt_close)(hquery);
         }
 
         incidents
     }
-}
-
-unsafe fn fetch_latest_record_id_native(api: &NativeWevtApi, buf: &mut Vec<u16>) -> Option<u64> {
-    let channel = wide_null("Security");
-    let xpath = wide_null("*[System[(EventID=4663)]]");
-    let hquery = (api.evt_query)(
-        std::ptr::null_mut(),
-        channel.as_ptr(),
-        xpath.as_ptr(),
-        EVT_QUERY_CHANNEL_PATH | EVT_QUERY_REVERSE_DIRECTION,
-    );
-    if hquery.is_null() {
-        return None;
-    }
-
-    let mut hevt: HANDLE = std::ptr::null_mut();
-    let mut returned: u32 = 0;
-    let ok = (api.evt_next)(hquery, 1, &mut hevt, 0, 0, &mut returned);
-    let mut res = None;
-    if ok != 0 && returned == 1 && !hevt.is_null() {
-        if let Some(xml) = render_event_xml(api, hevt, buf) {
-            res = extract_xml_tag(&xml, "EventRecordID").and_then(|s| s.parse::<u64>().ok());
-        }
-        (api.evt_close)(hevt);
-    }
-    (api.evt_close)(hquery);
-    res
 }
 
 unsafe fn render_event_xml(
@@ -466,14 +507,6 @@ unsafe fn render_event_xml(
     Some(String::from_utf16_lossy(&slice[..trimmed_len]))
 }
 
-fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim())
-}
-
 fn extract_event_data(xml: &str, name: &str) -> Option<String> {
     for marker in [
         format!("<Data Name='{name}'>"),
@@ -495,5 +528,97 @@ fn parse_hex_or_dec_u32(raw: &str) -> Option<u32> {
         u32::from_str_radix(hex, 16).ok()
     } else {
         trimmed.parse::<u32>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn finds_another_process_holding_a_file() {
+        let me = std::process::id();
+        let path = std::env::temp_dir().join(format!("vigil-watch-{me}.txt"));
+        std::fs::write(&path, b"test").unwrap();
+        let files = [path.clone()];
+        let groups = [(std::env::temp_dir(), files.to_vec())];
+        let mut child = Command::new("powershell.exe")
+            .creation_flags(0x0800_0000)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "$s=[IO.File]::Open('{}','Open','Read','ReadWrite'); Start-Sleep 30",
+                path.display()
+            ))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while find_file_users(&files).is_empty() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pids = find_file_users(&files);
+
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.response_mode = crate::config::ResponseMode::Alert;
+        cfg.log_file = std::env::temp_dir().join(format!("vigil-watch-{me}.log"));
+        let rule = |dir: PathBuf| crate::config::ProtectedAppRule {
+            name: "test".into(),
+            category: "test".into(),
+            enabled: true,
+            is_custom: true,
+            directory: dir,
+            allowed_executables: vec!["\\powershell.exe".into()],
+        };
+        // Allowed in this very folder: never an incident.
+        let mut own = cfg.clone();
+        own.protected_apps = vec![rule(std::env::temp_dir())];
+        let mut r = IncidentResponder::new(None);
+        let own_hits = poll_open_files(&own, &[], &groups, &mut r, true);
+        // Allowed only in some other folder: found by the full check, skipped by the quick one.
+        let mut other = cfg.clone();
+        other.protected_apps = vec![rule(PathBuf::from("C:\\elsewhere"))];
+        let quick = poll_open_files(&other, &[], &groups, &mut r, false);
+        let full = poll_open_files(&other, &[], &groups, &mut r, true);
+        // Unknown program: found at once, reported once.
+        let mut r = IncidentResponder::new(None);
+        let first = poll_open_files(&cfg, &[], &groups, &mut r, false);
+        let again = poll_open_files(&cfg, &[], &groups, &mut r, true);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&cfg.log_file);
+        assert_eq!(pids, vec![child.id()]);
+        assert_eq!((own_hits, quick, full, first, again), (0, 0, 1, 1, 0));
+    }
+
+    /// Reading the Security log needs admin rights, so this checks the same mechanism on the
+    /// Application log. Ignored by default because it writes one entry there.
+    #[test]
+    #[ignore]
+    fn subscription_delivers_only_new_events() {
+        let api = NativeWevtApi::load().unwrap();
+        let sub = EventSubscription::open(&api, "Application", "*[System[(EventID=4663)]]").unwrap();
+        let mut buf = vec![0u16; 16];
+        assert!(sub.drain(&api, &mut buf).is_empty());
+        let ok = Command::new("powershell.exe")
+            .creation_flags(0x0800_0000)
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("[Diagnostics.EventLog]::WriteEntry('Application','Vigil test','Information',4663)")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let start = Instant::now();
+        let mut got = Vec::new();
+        while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+            got = sub.drain(&api, &mut buf);
+        }
+        assert_eq!(got.len(), 1);
+        assert!(got[0].contains("Vigil test"));
+        assert!(sub.drain(&api, &mut buf).is_empty());
     }
 }

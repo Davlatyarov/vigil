@@ -1,4 +1,4 @@
-use crate::autostart::{is_autostart_enabled, set_autostart};
+use crate::autostart::{current_user_sid, is_autostart_enabled, set_autostart};
 use crate::canary::{deploy_and_collect_targets, WatchedTargets};
 use crate::clipper::ClipperShield;
 use crate::config::GuardConfig;
@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
 use windows_sys::Win32::Foundation::{FALSE, HWND};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,7 +30,6 @@ pub struct AppContext {
     pub gui_hwnd: AtomicIsize,
     pub selected_incident_id: AtomicU64,
     pub first_close_notified: AtomicBool,
-    pub start_instant: Instant,
     pub is_elevated: bool,
     pub kernel_audit_active: AtomicBool,
 }
@@ -59,7 +57,6 @@ impl AppContext {
             gui_hwnd: AtomicIsize::new(0),
             selected_incident_id: AtomicU64::new(first_id),
             first_close_notified: AtomicBool::new(false),
-            start_instant: Instant::now(),
             is_elevated: is_process_elevated(),
             kernel_audit_active: AtomicBool::new(false),
         })
@@ -121,7 +118,7 @@ impl AppContext {
     }
 
     /// Spawns a safe simulated unauthorized reader process against one of the active decoy files
-    /// so the user can test CanaryGuard live from the GUI with one click.
+    /// so the user can test Vigil live from the GUI with one click.
     pub fn trigger_simulated_attack(self: &Arc<Self>) {
         // Ensure protection is enabled and at least one decoy exists
         let decoy_opt = {
@@ -137,8 +134,8 @@ impl AppContext {
         let Some(decoy_file) = decoy_opt else {
             send_tray_notification(
                 self,
-                "Нет активных приманок",
-                "Включите хотя бы одну категорию приманок на вкладке «Ловушки и Telegram».",
+                "Все ловушки выключены",
+                "Включите хотя бы одну на вкладке «Защита», страница «Ловушки и буфер».",
                 true,
             );
             return;
@@ -170,40 +167,57 @@ impl AppContext {
         });
     }
 
-    /// Relaunches CanaryGuard with Administrator rights via Windows UAC (`runas`) to enable NTFS Kernel Audit.
+    /// Relaunches Vigil with Administrator rights via Windows UAC (`runas`) to enable NTFS Kernel Audit.
     pub fn relaunch_as_admin(&self) {
-        if let Ok(exe) = std::env::current_exe() {
-            let clean_exe = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-            unsafe {
-                let verb = wide_null("runas");
-                let file = wide_null(&clean_exe);
-                let dir = wide_null(&self.base_dir.to_string_lossy());
-                // Pass `--elevated-relaunch` so the new instance waits briefly for the old mutex to close
-                let params = wide_null("--elevated-relaunch");
-                let res = ShellExecuteW(
-                    self.gui_hwnd.load(Ordering::Relaxed) as HWND,
-                    verb.as_ptr(),
-                    file.as_ptr(),
-                    params.as_ptr(),
-                    dir.as_ptr(),
-                    SW_SHOWNORMAL,
-                ) as isize;
-
-                // ShellExecuteW returns > 32 on success
-                if res > 32 {
-                    self.running.store(false, Ordering::SeqCst);
-                    let gui = self.gui_hwnd.load(Ordering::Relaxed);
-                    if gui != 0 {
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            gui as HWND,
-                            windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
-                            999, // force exit code
-                            0,
-                        );
-                    }
+        // Pass `--elevated-relaunch` so the new instance waits briefly for the old mutex to close
+        if self.run_self_elevated("--elevated-relaunch") {
+            self.running.store(false, Ordering::SeqCst);
+            let gui = self.gui_hwnd.load(Ordering::Relaxed);
+            if gui != 0 {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        gui as HWND,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        999, // force exit code
+                        0,
+                    );
                 }
             }
         }
+    }
+
+    /// Turns the logon task on or off in a separate elevated process (UAC prompt).
+    /// When turning on, that process also replaces this instance with the elevated one.
+    pub fn request_admin_autostart(&self, enable: bool) -> bool {
+        let Some(sid) = current_user_sid() else {
+            return false;
+        };
+        let cmd = if enable { "admin-on" } else { "admin-off" };
+        self.run_self_elevated(&format!("--autostart {cmd} --for-user {sid}"))
+    }
+
+    /// Returns `false` if the user declined the UAC prompt.
+    fn run_self_elevated(&self, params: &str) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let clean_exe = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let verb = wide_null("runas");
+        let file = wide_null(&clean_exe);
+        let dir = wide_null(&self.base_dir.to_string_lossy());
+        let params = wide_null(params);
+        let res = unsafe {
+            ShellExecuteW(
+                self.gui_hwnd.load(Ordering::Relaxed) as HWND,
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW returns > 32 on success
+        res as isize > 32
     }
 }
 

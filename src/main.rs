@@ -12,11 +12,14 @@ mod responder;
 mod state;
 mod tray;
 
-use crate::autostart::set_autostart;
+use crate::autostart::{
+    finish_admin_autostart, is_admin_autostart_enabled, migrate_legacy_autostart,
+    prepare_admin_autostart, remove_admin_autostart, run_admin_task, set_autostart,
+};
 use crate::canary::deploy_and_collect_targets;
 use crate::config::{GuardConfig, ResponseMode};
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
-use crate::monitor::{poll_restart_manager, KernelAuditWatcher};
+use crate::monitor::{is_process_elevated, poll_open_files, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
 use crate::state::{wide_null, AppContext};
 use crate::tray::init_system_tray;
@@ -32,7 +35,9 @@ use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, MessageBoxW, PostMessageW, MB_ICONERROR, WM_CLOSE,
+};
 
 fn main() -> Result<()> {
     unsafe {
@@ -45,6 +50,7 @@ fn main() -> Result<()> {
     let mut config_path: Option<PathBuf> = None;
     let mut mode_override: Option<ResponseMode> = None;
     let mut autostart_cmd: Option<String> = None;
+    let mut for_user: Option<String> = None;
     let mut start_in_background = false;
     let mut elevated_relaunch = false;
     let mut run_self_test = false;
@@ -67,6 +73,10 @@ fn main() -> Result<()> {
             }
             "--autostart" if i + 1 < args.len() => {
                 autostart_cmd = Some(args[i + 1].to_lowercase());
+                i += 1;
+            }
+            "--for-user" if i + 1 < args.len() => {
+                for_user = Some(args[i + 1].clone());
                 i += 1;
             }
             "--background" => {
@@ -94,6 +104,17 @@ fn main() -> Result<()> {
         match cmd.as_str() {
             "on" | "enable" => set_autostart(true, cfg.response_mode)?,
             "off" | "disable" => set_autostart(false, cfg.response_mode)?,
+            "admin-on" | "admin-off" => {
+                let result = if cmd == "admin-off" {
+                    remove_admin_autostart()
+                } else {
+                    install_admin_autostart(&cfg, &base_dir, for_user.as_deref())
+                };
+                if let Err(ref e) = result {
+                    show_error(&format!("{e:#}"));
+                }
+                return result;
+            }
             _ => {}
         }
         return Ok(());
@@ -106,26 +127,64 @@ fn main() -> Result<()> {
     }
 
     if elevated_relaunch {
-        // Allow previous non-elevated instance up to 1.5s to release singleton mutex
-        for _ in 0..15 {
-            if can_probe_mutex_free() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        wait_for_previous_instance();
     }
 
     let Some(_singleton_guard) = acquire_singleton_mutex() else {
-        // Bring already-running CanaryGuard window to front
-        unsafe {
-            let cls = wide_null("FalconGuardTacticalWindow");
-            let existing_hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
-            if !existing_hwnd.is_null() {
-                PostMessageW(existing_hwnd, WM_APP_SHOW_WINDOW, 0, 0);
-            }
-        }
+        // Bring already-running Vigil window to front
+        post_to_running_window(WM_APP_SHOW_WINDOW, 0);
         return Ok(());
     };
+
+    // Started by hand while admin autostart is set up: start the elevated copy instead.
+    if !elevated_relaunch && !is_process_elevated() && is_admin_autostart_enabled() {
+        drop(_singleton_guard);
+        if run_admin_task().is_ok() {
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(100));
+                if start_in_background || post_to_running_window(WM_APP_SHOW_WINDOW, 0) {
+                    return Ok(());
+                }
+            }
+        }
+        // The task did not come up: better to run without admin rights than not at all.
+        return run_guard(base_dir, resolved_config_path, cfg, targets, start_in_background);
+    }
+
+    run_guard_locked(
+        _singleton_guard,
+        base_dir,
+        resolved_config_path,
+        cfg,
+        targets,
+        start_in_background,
+    )
+}
+
+fn run_guard(
+    base_dir: PathBuf,
+    config_path: PathBuf,
+    cfg: GuardConfig,
+    targets: crate::canary::WatchedTargets,
+    start_in_background: bool,
+) -> Result<()> {
+    match acquire_singleton_mutex() {
+        Some(guard) => {
+            run_guard_locked(guard, base_dir, config_path, cfg, targets, start_in_background)
+        }
+        None => Ok(()),
+    }
+}
+
+fn run_guard_locked(
+    _singleton_guard: MutexGuard,
+    base_dir: PathBuf,
+    resolved_config_path: PathBuf,
+    cfg: GuardConfig,
+    targets: crate::canary::WatchedTargets,
+    start_in_background: bool,
+) -> Result<()> {
+    migrate_legacy_autostart(cfg.response_mode);
 
     let ctx = AppContext::new(base_dir, resolved_config_path, cfg, targets);
 
@@ -146,6 +205,48 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Returns `false` if no Vigil window exists.
+fn post_to_running_window(msg: u32, wparam: usize) -> bool {
+    unsafe {
+        let cls = wide_null("FalconGuardTacticalWindow");
+        let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+        !hwnd.is_null() && PostMessageW(hwnd, msg, wparam, 0) != 0
+    }
+}
+
+/// Gives the previous instance up to 8 s to release the singleton mutex.
+fn wait_for_previous_instance() -> bool {
+    for _ in 0..80 {
+        if can_probe_mutex_free() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn install_admin_autostart(
+    cfg: &GuardConfig,
+    base_dir: &Path,
+    for_user: Option<&str>,
+) -> Result<()> {
+    prepare_admin_autostart(cfg, base_dir, for_user)?;
+    // 999 = really exit, do not hide in the tray.
+    post_to_running_window(WM_CLOSE, 999);
+    if !wait_for_previous_instance() {
+        anyhow::bail!("Автозапуск настроен, но прежняя копия Vigil не закрылась. Перезагрузите компьютер.");
+    }
+    finish_admin_autostart()
+}
+
+fn show_error(text: &str) {
+    let text = wide_null(text);
+    let title = wide_null("Vigil");
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR);
+    }
+}
+
 fn run_protection_worker(ctx: Arc<AppContext>) {
     let mut responder = IncidentResponder::new(Some(Arc::clone(&ctx)));
 
@@ -158,7 +259,14 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     ctx.kernel_audit_active
         .store(kernel_audit.is_active(), Ordering::Relaxed);
 
-    let mut tick: u64 = 0;
+    // With kernel audit Windows itself reports every read; polling is only a backstop then.
+    const BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
+    const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    let mut last_poll: Option<Instant> = None;
+    let mut last_app_check: Option<Instant> = None;
+    let is_due = |last: Option<Instant>, interval: Duration| {
+        last.map_or(true, |at| at.elapsed() >= interval)
+    };
 
     while ctx.running.load(Ordering::Relaxed) {
         let current_cfg = ctx.config.read().unwrap().clone();
@@ -172,23 +280,31 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 )
             };
 
-            poll_restart_manager(
-                &current_cfg,
-                &canary_files,
-                &protected_groups,
-                &mut responder,
-            );
-
-            if kernel_audit.is_active()
-                && current_cfg.use_kernel_audit_when_elevated
-                && tick % 4 == 0
+            let use_audit =
+                kernel_audit.is_active() && current_cfg.use_kernel_audit_when_elevated;
+            if !(use_audit && kernel_audit.covers_everything())
+                || is_due(last_poll, BACKSTOP_INTERVAL)
             {
+                last_poll = Some(Instant::now());
+                let check_apps = is_due(last_app_check, APP_CHECK_INTERVAL);
+                if check_apps {
+                    last_app_check = last_poll;
+                }
+                poll_open_files(
+                    &current_cfg,
+                    &canary_files,
+                    &protected_groups,
+                    &mut responder,
+                    check_apps,
+                );
+            }
+
+            if use_audit {
                 kernel_audit.sync_watched_prefixes(&current_cfg, &canary_root);
                 kernel_audit.poll_security_events(&current_cfg, &mut responder);
             }
         }
 
-        tick = tick.wrapping_add(1);
         let sleep_ms = current_cfg.poll_interval_ms.clamp(60, 1000);
         thread::sleep(Duration::from_millis(sleep_ms));
     }
@@ -291,11 +407,12 @@ fn execute_self_test(
     let mut detected = false;
 
     while start.elapsed() < Duration::from_secs(6) {
-        let count = poll_restart_manager(
+        let count = poll_open_files(
             cfg,
             &targets.canary_files,
             &targets.protected_groups,
             &mut responder,
+            true,
         );
         if count > 0 {
             detected = true;

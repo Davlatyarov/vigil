@@ -14,10 +14,10 @@ pub enum IncidentStatus {
 impl IncidentStatus {
     pub fn label_ru(&self) -> String {
         match self {
-            IncidentStatus::Terminated => "Вырублен (Terminate)".to_string(),
-            IncidentStatus::Suspended => "Заморожен (Карантин)".to_string(),
-            IncidentStatus::AlertOnly => "Зафиксирован (Alert)".to_string(),
-            IncidentStatus::UnfrozenTrusted => "Разморожен (Доверенный)".to_string(),
+            IncidentStatus::Terminated => "Завершён".to_string(),
+            IncidentStatus::Suspended => "Заморожен".to_string(),
+            IncidentStatus::AlertOnly => "Только сообщено".to_string(),
+            IncidentStatus::UnfrozenTrusted => "Доверенный".to_string(),
             IncidentStatus::ActionFailed(e) => format!("Ошибка: {e}"),
         }
     }

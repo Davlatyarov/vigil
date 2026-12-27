@@ -1,18 +1,20 @@
 use crate::state::wide_null;
 use std::mem::{size_of, zeroed};
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GdiFlush, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    GdiFlush, GetTextExtentPoint32W, GetTextFaceW, IntersectClipRect, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_MODERN, FIXED_PITCH, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY,
-    TRANSPARENT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const LOGO_80_BGRA: &[u8] = include_bytes!("../assets/logo_80.bgra");
+/// Emblem with straight alpha, drawn by `assets/make_logo.py`.
+const LOGO_BGRA: &[u8] = include_bytes!("../assets/logo_128.bgra");
+const LOGO_SIZE: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RectI {
@@ -29,6 +31,14 @@ impl RectI {
 
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    pub fn intersect(&self, o: &RectI) -> RectI {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let w = ((self.x + self.w).min(o.x + o.w) - x).max(0);
+        let h = ((self.y + self.h).min(o.y + o.h) - y).max(0);
+        RectI::new(x, y, w, h)
     }
 
     pub fn to_win_rect(&self) -> RECT {
@@ -49,29 +59,29 @@ pub const fn hex_colorref(rgb: u32) -> u32 {
 }
 
 pub struct FontBank {
-    pub h1: HFONT,
-    pub h2: HFONT,
-    pub h3: HFONT,
+    pub title: HFONT,
+    pub number: HFONT,
+    pub heading: HFONT,
     pub body: HFONT,
-    pub body_bold: HFONT,
+    pub strong: HFONT,
     pub small: HFONT,
-    pub small_bold: HFONT,
-    pub stat_num: HFONT,
+    pub icon: HFONT,
+    pub icon_small: HFONT,
 }
 
 impl FontBank {
     pub fn create(scale: f32) -> Self {
         let s = |px: i32| -> i32 { -((px as f32 * scale).round() as i32) };
-        // Consolas monospace font gives authentic crisp Neo-Pixel / 8-Bit Cyber-Arcade character with full Cyrillic
+        let icons = icon_font_face();
         Self {
-            h1: make_pixel_font(s(21), 700),
-            h2: make_pixel_font(s(16), 700),
-            h3: make_pixel_font(s(14), 700),
-            body: make_pixel_font(s(13), 400),
-            body_bold: make_pixel_font(s(13), 700),
-            small: make_pixel_font(s(11), 400),
-            small_bold: make_pixel_font(s(11), 700),
-            stat_num: make_pixel_font(s(25), 700),
+            title: make_font("Segoe UI", s(24), 400, false),
+            number: make_font("Segoe UI", s(22), 400, false),
+            heading: make_font("Segoe UI Semibold", s(15), 600, false),
+            body: make_font("Segoe UI", s(14), 400, false),
+            strong: make_font("Segoe UI Semibold", s(14), 600, false),
+            small: make_font("Segoe UI", s(12), 400, false),
+            icon: make_font(icons, s(17), 400, true),
+            icon_small: make_font(icons, s(11), 400, true),
         }
     }
 }
@@ -80,14 +90,14 @@ impl Drop for FontBank {
     fn drop(&mut self) {
         unsafe {
             for f in [
-                self.h1,
-                self.h2,
-                self.h3,
+                self.title,
+                self.number,
+                self.heading,
                 self.body,
-                self.body_bold,
+                self.strong,
                 self.small,
-                self.small_bold,
-                self.stat_num,
+                self.icon,
+                self.icon_small,
             ] {
                 if !f.is_null() {
                     DeleteObject(f as HGDIOBJ);
@@ -97,9 +107,30 @@ impl Drop for FontBank {
     }
 }
 
-fn make_pixel_font(height: i32, weight: i32) -> HFONT {
+/// Windows 11 ships "Segoe Fluent Icons"; Windows 10 has the same glyph codes in the MDL2 font.
+fn icon_font_face() -> &'static str {
+    const FLUENT: &str = "Segoe Fluent Icons";
     unsafe {
-        let face = wide_null("Consolas");
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let font = make_font(FLUENT, -16, 400, true);
+        let old = SelectObject(dc, font as HGDIOBJ);
+        let mut buf = [0u16; 64];
+        let len = GetTextFaceW(dc, buf.len() as i32, buf.as_mut_ptr()).max(1) as usize;
+        SelectObject(dc, old);
+        DeleteObject(font as HGDIOBJ);
+        DeleteDC(dc);
+        let face = String::from_utf16_lossy(&buf[..len]);
+        if face.trim_end_matches('\0') == FLUENT {
+            FLUENT
+        } else {
+            "Segoe MDL2 Assets"
+        }
+    }
+}
+
+fn make_font(face: &str, height: i32, weight: i32, grayscale: bool) -> HFONT {
+    let quality = if grayscale { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
+    unsafe {
         CreateFontW(
             height,
             0,
@@ -112,19 +143,17 @@ fn make_pixel_font(height: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (FIXED_PITCH | FF_MODERN) as u32,
-            face.as_ptr(),
+            quality as u32,
+            0,
+            wide_null(face).as_ptr(),
         )
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum TextAlign {
     Left,
     Center,
-    Right,
 }
 
 /// Persistent renderer cache that reuses a single DIB backbuffer and font set across frames (0 per-frame allocations!)
@@ -178,39 +207,6 @@ pub fn trim_process_working_set() {
     }
 }
 
-pub fn query_current_ram_mb() -> f32 {
-    #[repr(C)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        page_fault_count: u32,
-        peak_working_set_size: usize,
-        working_set_size: usize,
-        quota_peak_paged_pool_usage: usize,
-        quota_paged_pool_usage: usize,
-        quota_peak_non_paged_pool_usage: usize,
-        quota_non_paged_pool_usage: usize,
-        pagefile_usage: usize,
-        peak_pagefile_usage: usize,
-    }
-    type K32GetProcessMemoryInfoFn =
-        unsafe extern "system" fn(*mut core::ffi::c_void, *mut ProcessMemoryCounters, u32) -> i32;
-
-    unsafe {
-        let k32 = GetModuleHandleW(wide_null("kernel32.dll").as_ptr());
-        if !k32.is_null() {
-            if let Some(f) = GetProcAddress(k32, b"K32GetProcessMemoryInfo\0".as_ptr()) {
-                let get_mem: K32GetProcessMemoryInfoFn = std::mem::transmute(f);
-                let mut pmc: ProcessMemoryCounters = zeroed();
-                pmc.cb = size_of::<ProcessMemoryCounters>() as u32;
-                if get_mem(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-                    return (pmc.working_set_size as f32) / (1024.0 * 1024.0);
-                }
-            }
-        }
-    }
-    0.0
-}
-
 pub struct OffscreenCanvas {
     pub width: i32,
     pub height: i32,
@@ -218,6 +214,7 @@ pub struct OffscreenCanvas {
     dib_bmp: HBITMAP,
     old_bmp: HGDIOBJ,
     pixels_ptr: *mut u32,
+    clip: RectI,
 }
 
 impl OffscreenCanvas {
@@ -261,231 +258,135 @@ impl OffscreenCanvas {
             dib_bmp,
             old_bmp,
             pixels_ptr: bits as *mut u32,
+            clip: RectI::new(0, 0, w, h),
         })
     }
 
     fn pixels_mut(&mut self) -> &mut [u32] {
         unsafe {
+            // GDI may still hold queued text for the same memory.
+            GdiFlush();
             std::slice::from_raw_parts_mut(self.pixels_ptr, (self.width * self.height) as usize)
         }
     }
 
-    /// Fills a retro-modern OLED dark canvas with subtle CRT scanlines and tactical pixel grid dots.
-    pub fn clear_neo_pixel_bg(&mut self, base_rgb: u32, scan_rgb: u32, dot_rgb: u32, grid_step: i32) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let step = grid_step.max(12) as usize;
-        let c_base = 0xFF00_0000 | base_rgb;
-        let c_scan = 0xFF00_0000 | scan_rgb;
-        let c_dot = 0xFF00_0000 | dot_rgb;
-        let buf = self.pixels_mut();
-
-        for y in 0..h {
-            let row_col = if y % 3 == 0 { c_scan } else { c_base };
-            let row = &mut buf[y * w..(y + 1) * w];
-            row.fill(row_col);
-            if y % step == 0 {
-                let mut x = 0;
-                while x < w {
-                    row[x] = c_dot;
-                    x += step;
-                }
+    /// Limits all drawing to `r`; `None` allows the whole canvas again.
+    pub fn set_clip(&mut self, r: Option<RectI>) {
+        let full = RectI::new(0, 0, self.width, self.height);
+        self.clip = r.map_or(full, |r| r.intersect(&full));
+        unsafe {
+            SelectClipRgn(self.mem_dc, std::ptr::null_mut());
+            if r.is_some() {
+                let c = self.clip;
+                IntersectClipRect(self.mem_dc, c.x, c.y, c.x + c.w, c.y + c.h);
             }
         }
     }
 
     pub fn fill_rect(&mut self, r: RectI, rgb: u32) {
-        let x0 = r.x.clamp(0, self.width) as usize;
-        let y0 = r.y.clamp(0, self.height) as usize;
-        let x1 = (r.x + r.w).clamp(0, self.width) as usize;
-        let y1 = (r.y + r.h).clamp(0, self.height) as usize;
-        if x0 >= x1 || y0 >= y1 {
+        let c = r.intersect(&self.clip);
+        if c.w <= 0 || c.h <= 0 {
             return;
         }
         let stride = self.width as usize;
-        let solid = 0xFF00_0000 | rgb;
+        let (x0, x1) = (c.x as usize, (c.x + c.w) as usize);
         let buf = self.pixels_mut();
-        for y in y0..y1 {
-            buf[y * stride + x0..y * stride + x1].fill(solid);
+        for y in c.y as usize..(c.y + c.h) as usize {
+            buf[y * stride + x0..y * stride + x1].fill(0xFF00_0000 | rgb);
         }
     }
 
-    /// Draws an authentic Modern 8-Bit / 16-Bit Stepped-Chamfer Pixel Panel:
-    /// - Crisp stepped pixel corners (`cut` pixels, quantized to `px_unit` pixel blocks — ZERO blurry round gradients!)
-    /// - Solid `px_unit`-thick pixel border
-    /// - Optional bottom tactile arcade shadow lip & glowing neon corner L-brackets!
-    pub fn draw_pixel_panel(
-        &mut self,
-        r: RectI,
-        px_unit: i32,
-        steps: i32,
-        fill_rgb: u32,
-        border_rgb: u32,
-        corner_bracket_opt: Option<u32>,
-    ) {
-        if r.w <= 4 || r.h <= 4 {
+    /// Smooth rounded rectangle. Only the corners need per-pixel coverage.
+    pub fn fill_round_rect(&mut self, r: RectI, radius: i32, rgb: u32) {
+        let rad = radius.min(r.w / 2).min(r.h / 2);
+        if rad <= 0 {
+            self.fill_rect(r, rgb);
             return;
         }
-        let u = px_unit.max(1);
-        let cut = (steps.max(0) * u).min(r.w / 3).min(r.h / 3);
+        self.fill_rect(RectI::new(r.x, r.y + rad, r.w, r.h - rad * 2), rgb);
+        self.fill_rect(RectI::new(r.x + rad, r.y, r.w - rad * 2, rad), rgb);
+        self.fill_rect(RectI::new(r.x + rad, r.y + r.h - rad, r.w - rad * 2, rad), rgb);
 
-        let w = self.width;
-        let h = self.height;
-        let stride = w as usize;
-        let c_fill = 0xFF00_0000 | fill_rgb;
-        let c_bord = 0xFF00_0000 | border_rgb;
+        let clip = self.clip;
+        let stride = self.width;
         let buf = self.pixels_mut();
-
-        let y_start = r.y.max(0);
-        let y_end = (r.y + r.h).min(h);
-
-        for py in y_start..y_end {
-            let ly = py - r.y;
-            let dist_y = ly.min(r.h - 1 - ly);
-            // Quantize corner staircase to `u`-pixel blocks for crisp 8-bit geometry!
-            let inset = if dist_y < cut {
-                ((cut - 1 - dist_y) / u + 1) * u
-            } else {
-                0
-            };
-
-            let row_x0 = (r.x + inset).clamp(0, w) as usize;
-            let row_x1 = (r.x + r.w - inset).clamp(0, w) as usize;
-            if row_x0 >= row_x1 {
-                continue;
-            }
-
-            let row_slice = &mut buf[(py as usize) * stride..((py as usize) + 1) * stride];
-
-            if dist_y < u {
-                // Top or bottom horizontal border bar
-                row_slice[row_x0..row_x1].fill(c_bord);
-            } else {
-                // Determine previous row's inset to close staircase corner steps cleanly
-                let prev_dist_y = dist_y - 1;
-                let prev_inset = if prev_dist_y < cut {
-                    ((cut - 1 - prev_dist_y) / u + 1) * u
-                } else {
-                    0
-                };
-                let side_thick = ((prev_inset - inset).max(0) + u) as usize;
-
-                row_slice[row_x0..row_x1].fill(c_fill);
-                let lb_end = (row_x0 + side_thick).min(row_x1);
-                row_slice[row_x0..lb_end].fill(c_bord);
-                let rb_start = row_x1.saturating_sub(side_thick).max(row_x0);
-                row_slice[rb_start..row_x1].fill(c_bord);
-            }
-        }
-
-        // Optional glowing neon tactical corner ticks (modern cyber-arcade accent)
-        if let Some(acc_rgb) = corner_bracket_opt {
-            let arm = (u * 5).min(r.w / 4).min(r.h / 4);
-            let t = u;
-            // Top-left & Top-right accent ticks along top border
-            self.fill_rect(RectI::new(r.x + cut, r.y, arm, t), acc_rgb);
-            self.fill_rect(RectI::new(r.x + r.w - cut - arm, r.y, arm, t), acc_rgb);
-            // Bottom-left & Bottom-right accent ticks along bottom border
-            self.fill_rect(RectI::new(r.x + cut, r.y + r.h - t, arm, t), acc_rgb);
-            self.fill_rect(
-                RectI::new(r.x + r.w - cut - arm, r.y + r.h - t, arm, t),
-                acc_rgb,
-            );
-        }
-    }
-
-    /// Draws an 8-Bit Mechanical Arcade Toggle Switch (`[ ON ■ ]` / `[ ■ OFF ]`).
-    pub fn draw_8bit_switch(&mut self, r: RectI, px_unit: i32, checked: bool, hovered: bool) {
-        let u = px_unit.max(1);
-        let (track_bg, border) = if checked {
-            (if hovered { 0x093D22 } else { 0x062B18 }, 0x00FF66)
-        } else {
-            (if hovered { 0x1A2330 } else { 0x111720 }, 0x334155)
-        };
-
-        self.draw_pixel_panel(r, u, 1, track_bg, border, None);
-
-        let pad = u * 2;
-        let knob_h = (r.h - pad * 2).max(u * 3);
-        let knob_w = (r.w / 2 - pad).max(knob_h);
-        let knob_x = if checked {
-            r.x + r.w - pad - knob_w
-        } else {
-            r.x + pad
-        };
-        let knob_r = RectI::new(knob_x, r.y + pad, knob_w, knob_h);
-        let knob_col = if checked { 0x00FF66 } else { 0x475569 };
-        self.fill_rect(knob_r, knob_col);
-
-        // Crisp 8-bit mechanical grip slit inside the thumb block
-        let slit_w = u;
-        let slit_h = (knob_h - u * 2).max(u);
-        let slit_col = if checked { 0x041F10 } else { 0x1E293B };
-        self.fill_rect(
-            RectI::new(
-                knob_r.x + knob_r.w / 2 - slit_w / 2,
-                knob_r.y + u,
-                slit_w,
-                slit_h,
-            ),
-            slit_col,
-        );
-    }
-
-    /// High-contrast alpha-blended blit of our 80x80 frameless Falcon emblem.
-    pub fn blit_brand_logo(&mut self, dst_x: i32, dst_y: i32, dst_size: i32) {
-        if dst_size <= 0 || LOGO_80_BGRA.len() < 80 * 80 * 4 {
-            return;
-        }
-        let stride = self.width as usize;
-        let w = self.width;
-        let h = self.height;
-        let buf = self.pixels_mut();
-
-        for dy in 0..dst_size {
-            let py = dst_y + dy;
-            if py < 0 || py >= h {
-                continue;
-            }
-            let sy = (((dy as f32 + 0.5) * 80.0) / (dst_size as f32))
-                .floor()
-                .clamp(0.0, 79.0) as usize;
-
-            for dx in 0..dst_size {
-                let px = dst_x + dx;
-                if px < 0 || px >= w {
+        for dy in 0..rad {
+            for dx in 0..rad {
+                let ox = rad as f32 - dx as f32 - 0.5;
+                let oy = rad as f32 - dy as f32 - 0.5;
+                let cover = (rad as f32 - (ox * ox + oy * oy).sqrt() + 0.5).clamp(0.0, 1.0);
+                let alpha = (cover * 255.0) as u8;
+                if alpha == 0 {
                     continue;
                 }
-                let sx = (((dx as f32 + 0.5) * 80.0) / (dst_size as f32))
-                    .floor()
-                    .clamp(0.0, 79.0) as usize;
+                for (px, py) in [
+                    (r.x + dx, r.y + dy),
+                    (r.x + r.w - 1 - dx, r.y + dy),
+                    (r.x + dx, r.y + r.h - 1 - dy),
+                    (r.x + r.w - 1 - dx, r.y + r.h - 1 - dy),
+                ] {
+                    if clip.contains(px, py) {
+                        let i = (py * stride + px) as usize;
+                        buf[i] = alpha_blend_px(buf[i], rgb, alpha);
+                    }
+                }
+            }
+        }
+    }
 
-                let off = (sy * 80 + sx) * 4;
-                let a = LOGO_80_BGRA[off + 3];
+    pub fn draw_box(&mut self, r: RectI, radius: i32, line: i32, fill: u32, border: u32) {
+        self.fill_round_rect(r, radius, border);
+        let inner = RectI::new(r.x + line, r.y + line, r.w - line * 2, r.h - line * 2);
+        self.fill_round_rect(inner, radius - line, fill);
+    }
+
+    /// Draws the emblem scaled down by averaging, so small sizes stay smooth.
+    pub fn draw_logo(&mut self, x: i32, y: i32, size: i32) {
+        let clip = self.clip;
+        let stride = self.width;
+        let step = LOGO_SIZE as f32 / size.max(1) as f32;
+        let span = |d: i32| {
+            let from = ((d as f32 * step) as usize).min(LOGO_SIZE - 1);
+            from..(((d + 1) as f32 * step).ceil() as usize).clamp(from + 1, LOGO_SIZE)
+        };
+        let buf = self.pixels_mut();
+        for dy in 0..size {
+            for dx in 0..size {
+                if !clip.contains(x + dx, y + dy) {
+                    continue;
+                }
+                let (mut b, mut g, mut r, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for sy in span(dy) {
+                    for sx in span(dx) {
+                        let p = &LOGO_BGRA[(sy * LOGO_SIZE + sx) * 4..][..4];
+                        let pa = p[3] as u32;
+                        b += p[0] as u32 * pa;
+                        g += p[1] as u32 * pa;
+                        r += p[2] as u32 * pa;
+                        a += pa;
+                        n += 1;
+                    }
+                }
                 if a > 0 {
-                    let b = LOGO_80_BGRA[off] as u32;
-                    let g = LOGO_80_BGRA[off + 1] as u32;
-                    let r = LOGO_80_BGRA[off + 2] as u32;
-                    let src_rgb = (r << 16) | (g << 8) | b;
-                    let idx = (py as usize) * stride + (px as usize);
-                    buf[idx] = alpha_blend_px(buf[idx], src_rgb, a);
+                    let rgb = ((r / a) << 16) | ((g / a) << 8) | (b / a);
+                    let i = ((y + dy) * stride + x + dx) as usize;
+                    buf[i] = alpha_blend_px(buf[i], rgb, (a / n) as u8);
                 }
             }
         }
     }
 
-    /// Renders a crisp 8x8 pixel-art icon scaled by integer `px_scale` (`2x` or `3x`).
-    pub fn draw_pixel_icon_8(&mut self, x: i32, y: i32, px_scale: i32, rows: &[u8; 8], rgb: u32) {
-        let s = px_scale.max(1);
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..8 {
-                if (bits & (0x80 >> rx)) != 0 {
-                    self.fill_rect(RectI::new(x + (rx as i32) * s, y + (ry as i32) * s, s, s), rgb);
-                }
-            }
+    pub fn text_width(&mut self, text: &str, font: HFONT) -> i32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            SelectObject(self.mem_dc, font as HGDIOBJ);
+            GetTextExtentPoint32W(self.mem_dc, wide.as_ptr(), wide.len() as i32, &mut size);
         }
+        size.cx
     }
 
+    /// One line, or wrapped lines when `multiline`. Long file paths are shortened in the middle.
     pub fn draw_text(
         &mut self,
         text: &str,
@@ -508,15 +409,22 @@ impl OffscreenCanvas {
             let h_flag = match align {
                 TextAlign::Left => DT_LEFT,
                 TextAlign::Center => DT_CENTER,
-                TextAlign::Right => DT_RIGHT,
             };
             let flags = if multiline {
                 h_flag | DT_WORDBREAK | DT_NOPREFIX
             } else {
-                h_flag | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+                let cut = if text.contains('\\') { DT_PATH_ELLIPSIS } else { DT_END_ELLIPSIS };
+                h_flag | DT_VCENTER | DT_SINGLELINE | cut | DT_NOPREFIX
             };
             DrawTextW(self.mem_dc, wide.as_ptr(), wide.len() as i32, &mut rc, flags);
         }
+    }
+
+    /// Pixels as 0xAARRGGBB rows, for the window preview test.
+    #[cfg(test)]
+    pub fn snapshot(&mut self) -> Vec<u32> {
+        unsafe { GdiFlush() };
+        self.pixels_mut().to_vec()
     }
 
     pub unsafe fn present(&self, target_dc: HDC) {

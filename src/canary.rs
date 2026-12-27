@@ -74,6 +74,12 @@ pub struct WatchedTargets {
     pub protected_groups: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
+/// Decoys outside the main decoy folder: `Documents\Wallet_Backups_Vault`.
+pub fn documents_decoy_dir() -> Option<PathBuf> {
+    let user_profile = std::env::var("USERPROFILE").ok()?;
+    Some(PathBuf::from(user_profile).join("Documents").join("Wallet_Backups_Vault"))
+}
+
 /// Synchronizes active synthetic decoy files on disk with user settings and collects all watched targets.
 pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<WatchedTargets> {
     let raw_canary_dir = cfg.resolved_canary_dir(base_dir);
@@ -110,10 +116,7 @@ pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<
     }
 
     // Optional Documents decoy vault (`%USERPROFILE%\Documents\Crypto_Backups_Canary`)
-    if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let docs_bait_dir = PathBuf::from(user_profile)
-            .join("Documents")
-            .join("Wallet_Backups_Vault");
+    if let Some(docs_bait_dir) = documents_decoy_dir() {
         if cfg.deploy_documents_baits && (cfg.decoy_wallets || cfg.decoy_credentials) {
             let _ = fs::create_dir_all(&docs_bait_dir);
             let doc_wallet = docs_bait_dir.join("seed_recovery_backup.txt");

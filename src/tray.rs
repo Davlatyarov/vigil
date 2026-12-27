@@ -1,4 +1,4 @@
-use crate::autostart::{is_autostart_enabled, set_autostart};
+use crate::autostart::{is_admin_autostart_enabled, is_autostart_enabled, set_autostart};
 use crate::config::ResponseMode;
 use crate::state::{load_brand_icon, open_folder_in_explorer, wide_null, AppContext};
 use anyhow::{bail, Result};
@@ -50,7 +50,7 @@ pub fn init_system_tray(ctx: Arc<AppContext>, show_startup_toast: bool) -> Resul
 
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = wide_null("CanaryGuardTrayHostClass");
-        let win_title = wide_null("CanaryGuardTray");
+        let win_title = wide_null("VigilTray");
         let icon = load_brand_icon(32);
 
         let mut wc: WNDCLASSW = zeroed();
@@ -86,8 +86,8 @@ pub fn init_system_tray(ctx: Arc<AppContext>, show_startup_toast: bool) -> Resul
 
         if show_startup_toast {
             ctx.notify(
-                "FALCON GUARD // ONLINE",
-                "Фоновая защита ловушек и программ активна. Нажмите на сокола в трее для открытия HUD.",
+                "Vigil включён",
+                "Защита работает. Чтобы открыть окно, нажмите на значок возле часов.",
                 false,
             );
         }
@@ -167,7 +167,7 @@ pub fn send_tray_notification(ctx: &AppContext, title: &str, body: &str, is_warn
 pub fn send_ephemeral_toast(title: &str, body: &str, is_warning: bool) {
     unsafe {
         let class_wide = wide_null("STATIC");
-        let name_wide = wide_null("CanaryGuardToast");
+        let name_wide = wide_null("VigilToast");
         let hinst = GetModuleHandleW(std::ptr::null());
         let hwnd = CreateWindowExW(
             0,
@@ -194,7 +194,7 @@ pub fn send_ephemeral_toast(title: &str, body: &str, is_warning: bool) {
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
         nid.hIcon = load_brand_icon(32);
         nid.dwInfoFlags = if is_warning { NIIF_WARNING } else { NIIF_INFO };
-        copy_wide_fixed("CanaryGuard Anti-Stealer", &mut nid.szTip);
+        copy_wide_fixed("Vigil", &mut nid.szTip);
         copy_wide_fixed(title, &mut nid.szInfoTitle);
         copy_wide_fixed(body, &mut nid.szInfo);
 
@@ -214,12 +214,12 @@ fn format_tooltip(ctx: &AppContext) -> String {
     let count = ctx.incidents.lock().map(|s| s.records.len()).unwrap_or(0);
     if active {
         format!(
-            "FALCON GUARD [ONLINE: {}] | Угроз: {}",
+            "Vigil: защита включена ({})\nЗаписей в журнале: {}",
             mode_label_ru(mode),
             count
         )
     } else {
-        format!("FALCON GUARD [PAUSED] | Угроз: {}", count)
+        format!("Vigil: защита на паузе\nЗаписей в журнале: {}", count)
     }
 }
 
@@ -283,6 +283,9 @@ unsafe extern "system" fn tray_wnd_proc(
                             open_folder_in_explorer(&t.canary_root);
                         }
                     }
+                    IDM_TOGGLE_AUTOSTART if is_admin_autostart_enabled() => {
+                        ctx.request_admin_autostart(false);
+                    }
                     IDM_TOGGLE_AUTOSTART => {
                         let next = !is_autostart_enabled();
                         let mode = ctx
@@ -335,31 +338,31 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         .map(|c| (c.protection_enabled, c.response_mode))
         .unwrap_or((true, ResponseMode::Terminate));
     let count = ctx.incidents.lock().map(|s| s.records.len()).unwrap_or(0);
-    let autostart = is_autostart_enabled();
+    let autostart = is_admin_autostart_enabled() || is_autostart_enabled();
 
-    let m_open = wide_null("Открыть FALCON GUARD");
+    let m_open = wide_null("Открыть Vigil");
     AppendMenuW(hmenu, MF_STRING, IDM_OPEN_APP, m_open.as_ptr());
 
     let status_txt = if active {
-        format!("Защита активна (Отражено угроз: {count})")
+        format!("Защита включена, записей в журнале: {count}")
     } else {
-        "Защита приостановлена".to_string()
+        "Защита на паузе".to_string()
     };
     let m_stat = wide_null(&status_txt);
     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, m_stat.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
     let m_shield = wide_null(if active {
-        "Приостановить защиту"
+        "Поставить на паузу"
     } else {
         "Включить защиту"
     });
     AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_SHIELD, m_shield.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_term = wide_null("Режим: Вырубать процесс (Terminate)");
-    let m_susp = wide_null("Режим: Карантин / Заморозка (Suspend)");
-    let m_alrt = wide_null("Режим: Только мониторинг (Alert)");
+    let m_term = wide_null("Нарушителя завершать");
+    let m_susp = wide_null("Нарушителя замораживать");
+    let m_alrt = wide_null("Только сообщать");
 
     AppendMenuW(
         hmenu,
@@ -382,10 +385,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_sim = wide_null("Тест ловушек (Симуляция стиллера)");
-    let m_clip = wide_null("Проверить буфер на Клиппер (BTC/ETH/USDT)");
-    let m_dec = wide_null("Открыть папку приманок");
-    let m_auto = wide_null("Автозапуск вместе с Windows");
+    let m_sim = wide_null("Проверить ловушки");
+    let m_clip = wide_null("Проверить буфер обмена");
+    let m_dec = wide_null("Открыть папку с ловушками");
+    let m_auto = wide_null("Запускать вместе с Windows");
 
     AppendMenuW(hmenu, MF_STRING, IDM_SIMULATE_ATTACK, m_sim.as_ptr());
     AppendMenuW(hmenu, MF_STRING, IDM_PROBE_CLIPPER, m_clip.as_ptr());
@@ -399,7 +402,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_exit = wide_null("Полный выход (Отключить защиту)");
+    let m_exit = wide_null("Выйти и отключить защиту");
     AppendMenuW(hmenu, MF_STRING, IDM_EXIT, m_exit.as_ptr());
 
     let mut pt: POINT = zeroed();
@@ -433,8 +436,8 @@ fn copy_wide_fixed(src: &str, dst: &mut [u16]) {
 
 pub fn mode_label_ru(m: ResponseMode) -> &'static str {
     match m {
-        ResponseMode::Alert => "Alert",
-        ResponseMode::Suspend => "Suspend",
-        ResponseMode::Terminate => "Terminate",
+        ResponseMode::Alert => "только сообщать",
+        ResponseMode::Suspend => "замораживать",
+        ResponseMode::Terminate => "завершать",
     }
 }
