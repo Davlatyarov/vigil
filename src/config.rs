@@ -32,6 +32,10 @@ pub struct GuardConfig {
     #[serde(default = "default_true")]
     pub protection_enabled: bool,
     pub response_mode: ResponseMode,
+    /// Freeze instead of terminate when a real program folder (not a decoy) is touched:
+    /// legitimate software reads those too, and a frozen process can be resumed.
+    #[serde(default = "default_true")]
+    pub freeze_in_protected_apps: bool,
     pub canary_dir: PathBuf,
     pub poll_interval_ms: u64,
     #[serde(default = "default_true")]
@@ -75,6 +79,7 @@ impl Default for GuardConfig {
         let mut cfg = Self {
             protection_enabled: true,
             response_mode: ResponseMode::Terminate,
+            freeze_in_protected_apps: true,
             canary_dir: PathBuf::from("canary_decoys"),
             poll_interval_ms: 150,
             use_kernel_audit_when_elevated: true,
@@ -638,6 +643,16 @@ impl GuardConfig {
         }
     }
 
+    /// Response for a hit on a protected program folder or, if `false`, on a decoy.
+    pub fn response_for(&self, is_protected_app: bool) -> ResponseMode {
+        match self.response_mode {
+            ResponseMode::Terminate if is_protected_app && self.freeze_in_protected_apps => {
+                ResponseMode::Suspend
+            }
+            mode => mode,
+        }
+    }
+
     pub fn active_protected_apps_count(&self) -> usize {
         self.protected_apps
             .iter()
@@ -816,5 +831,45 @@ fn detect_exe_from_registry(reg_path: &str) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(cleaned))
+    }
+}
+
+#[cfg(test)]
+impl GuardConfig {
+    /// Minimal config that does not scan the machine.
+    pub fn bare_for_tests() -> Self {
+        // Also what a config file written before `freeze_in_protected_apps` existed looks like.
+        toml::from_str(
+            r#"
+response_mode = "terminate"
+canary_dir = "canary_decoys"
+poll_interval_ms = 150
+enable_notifications = false
+log_file = "test.log"
+trusted_system_paths = []
+protected_apps = []
+"#,
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_apps_are_frozen_and_decoy_hits_terminated() {
+        let mut cfg = GuardConfig::bare_for_tests();
+        assert_eq!(cfg.response_for(true), ResponseMode::Suspend);
+        assert_eq!(cfg.response_for(false), ResponseMode::Terminate);
+
+        cfg.freeze_in_protected_apps = false;
+        assert_eq!(cfg.response_for(true), ResponseMode::Terminate);
+
+        // The option only softens Terminate; it never escalates Alert.
+        cfg.freeze_in_protected_apps = true;
+        cfg.response_mode = ResponseMode::Alert;
+        assert_eq!(cfg.response_for(true), ResponseMode::Alert);
     }
 }

@@ -1,8 +1,7 @@
-use crate::config::{GuardConfig, ResponseMode};
+use crate::config::GuardConfig;
 use crate::incidents::{IncidentRecord, IncidentStatus};
 use crate::responder::{
-    format_local_timestamp, query_process_image_path, suspend_process_by_pid,
-    terminate_process_by_pid,
+    format_local_timestamp, query_process_identity, query_process_image_path, respond_to_process,
 };
 use crate::state::AppContext;
 use std::fs::OpenOptions;
@@ -14,10 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetOpenClipboardWindow,
-    OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    GetOpenClipboardWindow, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -238,7 +238,15 @@ impl ClipperShield {
         let shield = Arc::clone(self);
         thread::spawn(move || {
             let tray = ctx.tray_hwnd.load(Ordering::Relaxed) as HWND;
-            let saved_clipboard = read_clipboard_short_text(32_768);
+            // Never touch the clipboard unless its whole content can be put back afterwards.
+            let saved = match ClipboardSnapshot::take() {
+                Ok(snapshot) => snapshot,
+                Err(reason) => {
+                    shield.finish_probe(&ctx, &format!("Проверка не запущена: {reason}"));
+                    ctx.notify("FALCON GUARD // ПРОВЕРКА НЕ ЗАПУЩЕНА", &reason, false);
+                    return;
+                }
+            };
 
             {
                 let mut st = shield.inner.lock().unwrap();
@@ -254,54 +262,99 @@ impl ClipperShield {
                 ("Bitcoin BTC", "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"),
             ];
 
+            let is_caught = || shield.inner.lock().unwrap().bait_caught;
             let mut caught = false;
+            let mut write_failed = false;
+            let mut user_copied = false;
+            // Differs from the current number only if somebody else wrote to the clipboard.
+            let mut our_sequence = saved.sequence;
+
             for (kind, bait_addr) in baits {
+                if clipboard_sequence() != our_sequence {
+                    user_copied = true;
+                    break;
+                }
                 {
                     let mut st = shield.inner.lock().unwrap();
-                    if st.bait_caught {
-                        caught = true;
-                        break;
-                    }
                     st.self_written_text = Some(bait_addr.to_string());
                     st.active_bait = Some((kind, bait_addr.to_string()));
                 }
-                let _ = write_clipboard_text(tray, bait_addr);
+                if !write_clipboard_text(tray, bait_addr) {
+                    write_failed = true;
+                    break;
+                }
+                our_sequence = clipboard_sequence();
                 thread::sleep(Duration::from_millis(380));
 
-                if shield.inner.lock().unwrap().bait_caught {
+                if is_caught() {
                     caught = true;
                     break;
                 }
-            }
-
-            // Clear bait state and restore user's original clipboard cleanly
-            {
-                let mut st = shield.inner.lock().unwrap();
-                st.active_bait = None;
-                st.self_written_text = saved_clipboard.clone();
-                if !caught {
-                    st.last_status_note =
-                        "Проверка завершена: скрытых клипперов в системе не обнаружено!".to_string();
+                let now = clipboard_sequence();
+                if now != our_sequence {
+                    // Let the WM_CLIPBOARDUPDATE handler decide first whether it was a clipper.
+                    thread::sleep(Duration::from_millis(150));
+                    if is_caught() {
+                        caught = true;
+                        break;
+                    }
+                    // Clipboard managers may rewrite the same text; anything else is the user's copy.
+                    if read_clipboard_short_text(1024).as_deref() != Some(bait_addr) {
+                        user_copied = true;
+                        break;
+                    }
+                    our_sequence = now;
                 }
             }
 
-            if let Some(orig) = saved_clipboard {
-                let _ = write_clipboard_text(tray, &orig);
-            } else {
-                let _ = clear_clipboard_safe(tray);
+            {
+                let mut st = shield.inner.lock().unwrap();
+                st.active_bait = None;
+                st.self_written_text = saved.text();
             }
 
-            shield.probe_running.store(false, Ordering::SeqCst);
-            ctx.request_gui_repaint();
+            // Whatever the user copied during the probe is newer than the snapshot: keep it.
+            let restored = user_copied || saved.restore(tray);
 
-            if !caught {
-                ctx.notify(
+            let (note, title, body) = if !restored {
+                (
+                    "Не удалось вернуть буфер обмена: он занят другой программой.",
+                    "FALCON GUARD // БУФЕР НЕ ВОССТАНОВЛЕН",
+                    "Буфер обмена занят другой программой. Скопируйте данные заново.",
+                )
+            } else if caught {
+                // The incident itself has already been reported.
+                shield.probe_running.store(false, Ordering::SeqCst);
+                ctx.request_gui_repaint();
+                return;
+            } else if user_copied {
+                (
+                    "Проверка прервана: вы скопировали новые данные, они сохранены.",
+                    "FALCON GUARD // ПРОВЕРКА ПРЕРВАНА",
+                    "Во время проверки вы скопировали новые данные. Они сохранены, запустите проверку ещё раз.",
+                )
+            } else if write_failed {
+                (
+                    "Проверка не завершена: буфер обмена занят другой программой.",
+                    "FALCON GUARD // ПРОВЕРКА НЕ ЗАВЕРШЕНА",
+                    "Буфер обмена занят другой программой. Попробуйте ещё раз.",
+                )
+            } else {
+                (
+                    "Проверка завершена: скрытых клипперов в системе не обнаружено!",
                     "FALCON GUARD // БУФЕР ЧИСТ",
                     "Проверка приманками BTC / ETH / USDT завершена — скрытых клипперов не обнаружено.",
-                    false,
-                );
-            }
+                )
+            };
+            shield.finish_probe(&ctx, note);
+            ctx.notify(title, body, false);
         });
+    }
+
+    fn finish_probe(&self, ctx: &Arc<AppContext>, note: &str) {
+        self.inner.lock().unwrap().last_status_note = note.to_string();
+        self.probe_running.store(false, Ordering::SeqCst);
+        ctx.request_gui_repaint();
     }
 
     /// Safe Live Clipper Attack Demo:
@@ -363,10 +416,10 @@ fn record_and_neutralize_clipper(
     attacker_wallet: &str,
     from_bait: bool,
 ) {
-    let resolved_path = if pid != 0 && pid != 4 {
-        query_process_image_path(pid).unwrap_or_else(|| format!("<unknown_pid_{pid}>"))
+    let (resolved_path, started) = if pid != 0 && pid != 4 {
+        query_process_identity(pid).unwrap_or_else(|| (format!("<unknown_pid_{pid}>"), 0))
     } else {
-        "<stealth_clipper_null_hwnd>".to_string()
+        ("<stealth_clipper_null_hwnd>".to_string(), 0)
     };
 
     let proc_short = Path::new(&resolved_path)
@@ -377,17 +430,7 @@ fn record_and_neutralize_clipper(
     let status = if pid == 0 || pid == 4 {
         IncidentStatus::AlertOnly
     } else {
-        match cfg.response_mode {
-            ResponseMode::Alert => IncidentStatus::AlertOnly,
-            ResponseMode::Suspend => match suspend_process_by_pid(pid) {
-                Ok(()) => IncidentStatus::Suspended,
-                Err(e) => IncidentStatus::ActionFailed(e),
-            },
-            ResponseMode::Terminate => match terminate_process_by_pid(pid) {
-                Ok(()) => IncidentStatus::Terminated,
-                Err(e) => IncidentStatus::ActionFailed(e),
-            },
-        }
+        respond_to_process(cfg.response_mode, pid, started)
     };
 
     let category = if from_bait {
@@ -417,6 +460,7 @@ fn record_and_neutralize_clipper(
         target_path: target_desc.clone(),
         category: category.clone(),
         detector: "AntiClipperWM".to_string(),
+        process_started: started,
         status,
     };
 
@@ -595,8 +639,12 @@ fn query_foreground_pid() -> u32 {
 }
 
 fn open_clipboard_retry(owner: HWND) -> bool {
+    open_clipboard_attempts(owner, 5)
+}
+
+fn open_clipboard_attempts(owner: HWND, attempts: u32) -> bool {
     unsafe {
-        for _ in 0..5 {
+        for _ in 0..attempts {
             if OpenClipboard(owner) != 0 {
                 return true;
             }
@@ -604,6 +652,149 @@ fn open_clipboard_retry(owner: HWND) -> bool {
         }
         false
     }
+}
+
+fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Formats whose handle is not global memory (or belongs to the owner's window).
+/// Windows recreates CF_BITMAP and CF_PALETTE from the saved CF_DIB.
+fn is_memory_format(format: u32) -> bool {
+    !matches!(
+        format,
+        2 | 3 | 9 | 14            // BITMAP, METAFILEPICT, PALETTE, ENHMETAFILE
+            | 0x80 | 0x82 | 0x83 | 0x8E // OWNERDISPLAY, DSP* handles
+            | 0x200..=0x3FF       // private and GDI object ranges
+    )
+}
+
+unsafe fn registered_format_name(format: u32) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetClipboardFormatNameW(format, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+/// Byte copy of everything on the clipboard: text, images, copied files, rich formats.
+struct ClipboardSnapshot {
+    formats: Vec<(u32, Vec<u8>)>,
+    sequence: u32,
+}
+
+impl ClipboardSnapshot {
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+
+    fn take() -> Result<Self, String> {
+        if !open_clipboard_attempts(std::ptr::null_mut(), 50) {
+            return Err("буфер обмена занят другой программой.".to_string());
+        }
+        let result = unsafe { Self::copy_open_clipboard() };
+        unsafe { CloseClipboard() };
+        // Read after closing: rendering delayed formats may change the number.
+        result.map(|formats| Self {
+            formats,
+            sequence: clipboard_sequence(),
+        })
+    }
+
+    unsafe fn copy_open_clipboard() -> Result<Vec<(u32, Vec<u8>)>, String> {
+        let unsupported =
+            || "в буфере данные, которые нельзя сохранить и вернуть. Они не тронуты.".to_string();
+        let mut formats = Vec::new();
+        let mut total = 0usize;
+        let mut seen_any = false;
+        let mut format = 0u32;
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            seen_any = true;
+            if !is_memory_format(format) {
+                continue;
+            }
+            if format >= 0xC000 {
+                match registered_format_name(format).as_str() {
+                    // Files that exist only inside the source program (e.g. mail attachments).
+                    "FileContents" | "FileGroupDescriptorW" | "FileGroupDescriptor" => {
+                        return Err(unsupported());
+                    }
+                    // Pointers into the source program; meaningless once copied.
+                    "DataObject" | "Ole Private Data" => continue,
+                    _ => {}
+                }
+            }
+            let handle = GetClipboardData(format) as HGLOBAL;
+            if handle.is_null() {
+                continue;
+            }
+            let size = GlobalSize(handle);
+            total = total.saturating_add(size);
+            if total > Self::MAX_BYTES {
+                return Err("в буфере слишком много данных. Они не тронуты.".to_string());
+            }
+            let ptr = GlobalLock(handle) as *const u8;
+            if ptr.is_null() {
+                continue;
+            }
+            formats.push((format, std::slice::from_raw_parts(ptr, size).to_vec()));
+            GlobalUnlock(handle);
+        }
+        if seen_any && formats.iter().all(|(_, bytes)| bytes.is_empty()) {
+            return Err(unsupported());
+        }
+        Ok(formats)
+    }
+
+    fn text(&self) -> Option<String> {
+        let (_, bytes) = self
+            .formats
+            .iter()
+            .find(|(format, _)| *format == CF_UNICODETEXT_VAL)?;
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .take_while(|&c| c != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    /// Puts the saved content back; an empty snapshot restores an empty clipboard.
+    fn restore(&self, owner: HWND) -> bool {
+        // The user's data is at stake, so wait up to ~2 s for a busy clipboard.
+        if !open_clipboard_attempts(owner, 300) {
+            return false;
+        }
+        unsafe {
+            EmptyClipboard();
+            let mut ok = true;
+            for (format, bytes) in &self.formats {
+                ok &= set_clipboard_bytes(*format, bytes);
+            }
+            CloseClipboard();
+            ok
+        }
+    }
+}
+
+/// The clipboard must be open. Windows owns the memory once SetClipboardData succeeds.
+unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+    if hmem.is_null() {
+        return false;
+    }
+    let dst = GlobalLock(hmem) as *mut u8;
+    if dst.is_null() {
+        GlobalFree(hmem);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    GlobalUnlock(hmem);
+    if SetClipboardData(format, hmem as HANDLE).is_null() {
+        GlobalFree(hmem);
+        return false;
+    }
+    true
 }
 
 fn read_clipboard_short_text(max_u16_units: usize) -> Option<String> {
@@ -672,13 +863,103 @@ fn write_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 }
 
-fn clear_clipboard_safe(owner: HWND) -> bool {
-    unsafe {
-        if !open_clipboard_retry(owner) {
-            return false;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateWindowStationW(
+            name: *const u16,
+            flags: u32,
+            access: u32,
+            security: *const core::ffi::c_void,
+        ) -> HANDLE;
+        fn SetProcessWindowStation(station: HANDLE) -> i32;
+    }
+
+    /// Each window station has its own clipboard, so the user's real one is never touched.
+    fn use_isolated_clipboard() {
+        const WINSTA_ALL_ACCESS: u32 = 0x37F;
+        unsafe {
+            let station =
+                CreateWindowStationW(std::ptr::null(), 0, WINSTA_ALL_ACCESS, std::ptr::null());
+            assert!(!station.is_null(), "no isolated window station");
+            assert_ne!(SetProcessWindowStation(station), 0);
         }
-        EmptyClipboard();
-        CloseClipboard();
-        true
+    }
+
+    fn put(items: &[(u32, Vec<u8>)]) {
+        assert!(open_clipboard_retry(std::ptr::null_mut()));
+        unsafe {
+            EmptyClipboard();
+            for (format, bytes) in items {
+                assert!(set_clipboard_bytes(*format, bytes), "format {format}");
+            }
+            CloseClipboard();
+        }
+    }
+
+    fn saved_bytes(snap: &ClipboardSnapshot, format: u32) -> &[u8] {
+        let found = snap.formats.iter().find(|(f, _)| *f == format);
+        &found.unwrap_or_else(|| panic!("format {format} lost")).1
+    }
+
+    // One test, because the clipboard is shared by the whole process.
+    #[test]
+    fn snapshot_restores_images_files_long_text_and_empty_clipboard() {
+        use_isolated_clipboard();
+        const CF_DIB: u32 = 8;
+        const CF_HDROP: u32 = 15;
+        let null = std::ptr::null_mut();
+
+        // 2x2 32-bit image: BITMAPINFOHEADER + pixels.
+        let mut dib = Vec::new();
+        for v in [40u32, 2, 2, 1 | (32 << 16), 0, 16, 0, 0, 0, 0] {
+            dib.extend(v.to_le_bytes());
+        }
+        dib.extend((0u8..16).collect::<Vec<_>>());
+
+        // DROPFILES header + double-null-terminated wide path list.
+        let mut hdrop = Vec::new();
+        for v in [20u32, 0, 0, 0, 1] {
+            hdrop.extend(v.to_le_bytes());
+        }
+        hdrop.extend("C:\\a.txt\0\0".encode_utf16().flat_map(u16::to_le_bytes));
+
+        // Longer than the old 32 768 character limit.
+        let long: String = "длинный текст ".repeat(5000);
+        let long_bytes: Vec<u8> = long
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        for (format, bytes) in [
+            (CF_DIB, dib),
+            (CF_HDROP, hdrop),
+            (CF_UNICODETEXT_VAL, long_bytes),
+        ] {
+            put(&[(format, bytes.clone())]);
+            let snap = ClipboardSnapshot::take().unwrap();
+            assert!(write_clipboard_text(null, "bait"));
+            assert_ne!(clipboard_sequence(), snap.sequence);
+            assert!(snap.restore(null));
+
+            let after = ClipboardSnapshot::take().unwrap();
+            // GlobalSize may round up, so compare the meaningful prefix.
+            assert!(saved_bytes(&after, format).starts_with(&bytes));
+            if format == CF_UNICODETEXT_VAL {
+                assert_eq!(after.text().as_deref(), Some(long.as_str()));
+            } else {
+                assert_eq!(after.text(), None, "bait must be gone");
+            }
+        }
+
+        put(&[]);
+        let empty = ClipboardSnapshot::take().unwrap();
+        assert!(write_clipboard_text(null, "bait"));
+        assert!(empty.restore(null));
+        assert!(ClipboardSnapshot::take().unwrap().formats.is_empty());
     }
 }

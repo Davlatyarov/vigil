@@ -171,7 +171,7 @@ pub fn poll_restart_manager(
             .cloned()
             .unwrap_or_else(|| cfg.canary_dir.clone());
 
-        if responder.evaluate_and_respond(cfg, pid, None, &exact_file, "RestartManager") {
+        if responder.evaluate_and_respond(cfg, pid, None, &exact_file, "RestartManager", false) {
             incidents += 1;
         }
     }
@@ -179,7 +179,7 @@ pub fn poll_restart_manager(
     for (rule_dir, files) in protected_groups {
         let lockers = find_processes_locking_files(files);
         for pid in lockers {
-            if responder.evaluate_and_respond(cfg, pid, None, rule_dir, "ProtectedAppGuard") {
+            if responder.evaluate_and_respond(cfg, pid, None, rule_dir, "ProtectedAppGuard", true) {
                 incidents += 1;
             }
         }
@@ -381,6 +381,7 @@ impl KernelAuditWatcher {
                                     proc_name.as_deref(),
                                     obj_path,
                                     "KernelAudit4663",
+                                    is_protected_hit,
                                 ) {
                                     incidents += 1;
                                 }

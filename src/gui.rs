@@ -5,7 +5,7 @@ use crate::canvas::{
 };
 use crate::config::ResponseMode;
 use crate::incidents::{IncidentRecord, IncidentStatus};
-use crate::responder::{resume_process_by_pid, terminate_process_by_pid};
+use crate::responder::{control_process, ProcessAction};
 use crate::state::{
     load_brand_icon, open_folder_in_explorer, reveal_in_explorer, wide_null, AppContext,
 };
@@ -153,10 +153,9 @@ enum UiAction {
     SelectIncident(u64),
     ClearIncidents,
     RevealIncidentFile(String),
-    KillIncidentPid(u64, u32),
+    KillIncidentPid(u64),
     WhitelistIncidentApp {
         rec_id: u64,
-        pid: u32,
         exe_path: String,
         relaunch: bool,
     },
@@ -171,6 +170,7 @@ enum UiAction {
     ToggleNotifications,
     ToggleMinimizeToTray,
     ToggleKernelAuditSetting,
+    ToggleFreezeInProtectedApps,
     CreateDesktopShortcut,
 }
 
@@ -749,7 +749,6 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
             hwnd,
             UiAction::WhitelistIncidentApp {
                 rec_id: rec.id,
-                pid: rec.pid,
                 exe_path: rec.process_path.clone(),
                 relaunch: false,
             },
@@ -758,13 +757,12 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
             hwnd,
             UiAction::WhitelistIncidentApp {
                 rec_id: rec.id,
-                pid: rec.pid,
                 exe_path: rec.process_path.clone(),
                 relaunch: true,
             },
         ),
         3 => handle_ui_action(hwnd, UiAction::RevealIncidentFile(rec.process_path.clone())),
-        4 => handle_ui_action(hwnd, UiAction::KillIncidentPid(rec.id, rec.pid)),
+        4 => handle_ui_action(hwnd, UiAction::KillIncidentPid(rec.id)),
         5 => handle_ui_action(hwnd, UiAction::DeleteSingleIncident(rec.id)),
         _ => {}
     }
@@ -914,8 +912,8 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         UiAction::RevealIncidentFile(path) => {
             reveal_in_explorer(&path);
         }
-        UiAction::KillIncidentPid(rec_id, pid) => {
-            let res = terminate_process_by_pid(pid);
+        UiAction::KillIncidentPid(rec_id) => {
+            let res = control_incident_process(ctx, rec_id, ProcessAction::Terminate);
             let inc_path = ctx
                 .config
                 .read()
@@ -933,11 +931,10 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::WhitelistIncidentApp {
             rec_id,
-            pid,
             exe_path,
             relaunch,
         } => {
-            let _ = resume_process_by_pid(pid);
+            let _ = control_incident_process(ctx, rec_id, ProcessAction::Resume);
             if !exe_path.starts_with('<') {
                 ctx.update_config(|c| {
                     let exists = c
@@ -1036,6 +1033,9 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 c.use_kernel_audit_when_elevated = !c.use_kernel_audit_when_elevated
             });
         }
+        UiAction::ToggleFreezeInProtectedApps => {
+            ctx.update_config(|c| c.freeze_in_protected_apps = !c.freeze_in_protected_apps);
+        }
         UiAction::CreateDesktopShortcut => match create_desktop_shortcut(&ctx.base_dir) {
             Ok(lnk_path) => {
                 set_flash_message(&format!(">> ЯРЛЫК СОЗДАН: {}", lnk_path.display()));
@@ -1050,6 +1050,24 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
             }
         },
     }
+}
+
+/// Acts on the process of a journal record, unless its PID now belongs to another process.
+fn control_incident_process(
+    ctx: &Arc<AppContext>,
+    rec_id: u64,
+    action: ProcessAction,
+) -> Result<(), String> {
+    let (pid, started) = ctx
+        .incidents
+        .lock()
+        .ok()
+        .and_then(|store| {
+            let rec = store.records.iter().find(|r| r.id == rec_id)?;
+            Some((rec.pid, rec.process_started))
+        })
+        .ok_or_else(|| "Запись не найдена".to_string())?;
+    control_process(pid, started, action)
 }
 
 fn run_add_custom_protected_app_wizard(owner: HWND, ctx: &Arc<AppContext>) {
@@ -1894,7 +1912,11 @@ fn render_tab_dashboard(
         (
             ResponseMode::Terminate,
             "[X] TERMINATE — МГНОВЕННОЕ УНИЧТОЖЕНИЕ",
-            "Принудительно вырубает чужой процесс при попытке прочитать секретный файл сессии или приманку.",
+            if cfg.freeze_in_protected_apps {
+                "Вырубает процесс, тронувший приманку. В папках программ — заморозка (меняется в Настройках)."
+            } else {
+                "Принудительно вырубает чужой процесс при попытке прочитать секретный файл сессии или приманку."
+            },
         ),
         (
             ResponseMode::Suspend,
@@ -2692,7 +2714,6 @@ fn render_tab_incidents(
             rect: b_wl,
             action: UiAction::WhitelistIncidentApp {
                 rec_id: rec.id,
-                pid: rec.pid,
                 exe_path: rec.process_path.clone(),
                 relaunch: false,
             },
@@ -2716,7 +2737,6 @@ fn render_tab_incidents(
             rect: b_run,
             action: UiAction::WhitelistIncidentApp {
                 rec_id: rec.id,
-                pid: rec.pid,
                 exe_path: rec.process_path.clone(),
                 relaunch: true,
             },
@@ -2758,7 +2778,7 @@ fn render_tab_incidents(
             );
             hits.push(HitRegion {
                 rect: b_kill,
-                action: UiAction::KillIncidentPid(rec.id, rec.pid),
+                action: UiAction::KillIncidentPid(rec.id),
             });
         }
     } else {
@@ -2965,6 +2985,12 @@ fn render_tab_settings(
             cfg.use_kernel_audit_when_elevated,
             UiAction::ToggleKernelAuditSetting,
         ),
+        (
+            "ЗАМОРОЗКА ВМЕСТО УНИЧТОЖЕНИЯ ДЛЯ ПАПОК ПРОГРАММ",
+            "В режиме TERMINATE: ловушки уничтожают процесс, а папки программ лишь замораживают (можно вернуть в Журнале).",
+            cfg.freeze_in_protected_apps,
+            UiAction::ToggleFreezeInProtectedApps,
+        ),
     ];
 
     let mut y = cy_top + s(66);
@@ -3004,7 +3030,7 @@ fn render_tab_settings(
             rect: card,
             action: act,
         });
-        y += s(86);
+        y += s(80);
     }
 
     let lnk_btn = RectI::new(cx, y + s(8), s(316), s(40));

@@ -33,6 +33,9 @@ pub struct IncidentRecord {
     pub target_path: String,
     pub category: String,
     pub detector: String,
+    /// Creation time of the process (FILETIME ticks); 0 if unknown or saved by an older version.
+    #[serde(default)]
+    pub process_started: u64,
     pub status: IncidentStatus,
 }
 
