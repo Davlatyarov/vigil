@@ -409,7 +409,7 @@ impl KernelAuditWatcher {
             .protected_apps
             .iter()
             .filter(|r| r.enabled && r.directory.exists())
-            .map(|r| r.directory.to_string_lossy().to_lowercase())
+            .map(|r| format!("{}\\", r.directory.to_string_lossy().trim_end_matches('\\').to_lowercase()))
             .collect();
 
         if !self.enabled {
@@ -616,7 +616,7 @@ mod tests {
             enabled: true,
             is_custom: true,
             directory: dir,
-            allowed_executables: vec!["\\powershell.exe".into()],
+            allowed_executables: vec![r"c:\windows\system32\windowspowershell\v1.0\powershell.exe".into()],
         };
         // Allowed in this very folder: never an incident.
         let mut own = cfg.clone();

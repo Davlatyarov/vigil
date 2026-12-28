@@ -802,14 +802,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 hwnd,
                 "Выберите дополнительный .exe для доступа к этой папке",
             ) {
-                let low = picked_exe.to_lowercase();
-                ctx.update_config(|c| {
-                    if let Some(rule) = c.protected_apps.get_mut(idx) {
-                        if !rule.allowed_executables.contains(&low) {
-                            rule.allowed_executables.push(low);
-                        }
-                    }
-                });
+                ctx.update_config(|c| c.allow_in_app(idx, &picked_exe));
                 set_flash_message("Доступ разрешён");
             }
         }
@@ -904,15 +897,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         } => {
             let _ = control_incident_process(ctx, rec_id, ProcessAction::Resume);
             if !exe_path.starts_with('<') {
-                ctx.update_config(|c| {
-                    let exists = c
-                        .user_exclusions
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&exe_path));
-                    if !exists {
-                        c.user_exclusions.push(exe_path.clone());
-                    }
-                });
+                ctx.update_config(|c| c.trust_program(&exe_path));
             }
             let inc_path = ctx
                 .config
@@ -968,15 +953,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
             if let Some(picked_exe) =
                 prompt_open_exe_dialog(hwnd, "Выберите доверенную программу (.exe)")
             {
-                ctx.update_config(|c| {
-                    let exists = c
-                        .user_exclusions
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&picked_exe));
-                    if !exists {
-                        c.user_exclusions.push(picked_exe);
-                    }
-                });
+                ctx.update_config(|c| c.trust_program(&picked_exe));
             }
         }
         UiAction::RemoveWhitelistIndex(idx) => {

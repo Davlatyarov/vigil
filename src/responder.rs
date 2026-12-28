@@ -95,11 +95,14 @@ impl IncidentResponder {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| resolved_path.clone());
-        let category = if is_protected_app {
+        let mut category = if is_protected_app {
             classify_target_category(target_file)
         } else {
             crate::decoys::category(target_file).to_string()
         };
+        if cfg.is_impostor(&exe_lower, target_file) {
+            category += ". Подпись программы неверна";
+        }
         let status_label = status.label_ru();
 
         let rec = IncidentRecord {

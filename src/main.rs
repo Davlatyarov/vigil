@@ -12,6 +12,7 @@ mod incidents;
 mod monitor;
 mod responder;
 mod sacl;
+mod signature;
 mod state;
 mod storage;
 mod tray;
@@ -278,6 +279,8 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     let mut last_poll: Option<Instant> = None;
     let mut last_app_check: Option<Instant> = None;
+    let learner = Arc::clone(&ctx);
+    thread::spawn(move || learn_publishers(&learner));
     const FILE_LIST_INTERVAL: Duration = Duration::from_secs(10);
     let mut last_file_list = Some(Instant::now());
     let is_due = |last: Option<Instant>, interval: Duration| {
@@ -330,6 +333,34 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         thread::sleep(Duration::from_millis(sleep_ms));
     }
     kernel_audit.shut_down();
+}
+
+/// Notes who signed the allowed programs, now and whenever new ones are added. In its own thread,
+/// because reading large programs takes a while.
+fn learn_publishers(ctx: &AppContext) {
+    let mut again = true;
+    while ctx.running.load(Ordering::Relaxed) {
+        let cfg = ctx.config.read().unwrap().clone();
+        let found = cfg.find_publishers(again);
+        again = false;
+        if !found.is_empty() {
+            let mut cfg = ctx.config.write().unwrap();
+            for (entry, names) in found {
+                // The user may have decided about this program in the meantime.
+                let known = cfg.publishers.entry(entry).or_default();
+                if known.is_empty() {
+                    *known = names;
+                }
+            }
+            let _ = cfg.save(&ctx.config_path);
+        }
+        for _ in 0..30 {
+            if !ctx.running.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 fn detect_app_base_dir() -> PathBuf {

@@ -1,10 +1,13 @@
 use crate::decoys::{MAIN_DIR, OLD_MAIN_DIR};
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
+use crate::signature::{self, Signature};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,19 +28,6 @@ pub struct ProtectedAppRule {
     pub is_custom: bool,
     pub directory: PathBuf,
     pub allowed_executables: Vec<String>,
-}
-
-impl ProtectedAppRule {
-    fn allows(&self, exe_path_lower: &str) -> bool {
-        self.allowed_executables.iter().any(|allowed| {
-            let a = allowed.to_lowercase();
-            if a.ends_with('\\') {
-                exe_path_lower.starts_with(&a)
-            } else {
-                exe_path_lower.contains(&a)
-            }
-        })
-    }
 }
 
 fn default_category() -> String {
@@ -91,6 +81,10 @@ pub struct GuardConfig {
     #[serde(skip)]
     pub load_warning: Option<String>,
     pub protected_apps: Vec<ProtectedAppRule>,
+    /// Who signed the allowed programs, by entry. Nothing is noted for places that only
+    /// administrators can write to; an empty list means the program has no signature.
+    #[serde(default)]
+    pub publishers: BTreeMap<String, Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -132,6 +126,7 @@ impl Default for GuardConfig {
             removed_by_user: Vec::new(),
             load_warning: None,
             protected_apps: Vec::new(),
+            publishers: BTreeMap::new(),
         };
         cfg.scan_and_sync_installed_apps();
         cfg
@@ -207,7 +202,7 @@ impl GuardConfig {
                 .to_string_lossy()
                 .to_lowercase(),
             "c:\\program files\\telegram desktop\\telegram.exe".to_string(),
-            "\\windowsapps\\telegrammessengerllp.telegramdesktop".to_string(),
+            "c:\\program files\\windowsapps\\telegrammessengerllp.telegramdesktop_*".to_string(),
         ];
         for tg_exe in &discovered_tg_exes {
             add_exe_and_updater(tg_exe, &mut main_tg_allowed);
@@ -348,7 +343,6 @@ impl GuardConfig {
             let allowed = vec![
                 "c:\\program files\\electrum\\".to_string(),
                 "c:\\program files (x86)\\electrum\\".to_string(),
-                "\\electrum".to_string(),
             ];
             if self.upsert_discovered_rule(
                 "Electrum — Файлы криптокошельков",
@@ -500,7 +494,8 @@ impl GuardConfig {
                 vec![
                     format!("{local_low}\\programs\\opera gx\\"),
                     format!("{local_low}\\programs\\opera\\"),
-                    "c:\\program files\\opera".to_string(),
+                    "c:\\program files\\opera\\".to_string(),
+                    "c:\\program files\\opera gx\\".to_string(),
                 ],
             ),
             (
@@ -511,7 +506,8 @@ impl GuardConfig {
                     .join("Network"),
                 vec![
                     format!("{local_low}\\programs\\opera\\"),
-                    "c:\\program files\\opera".to_string(),
+                    "c:\\program files\\opera\\".to_string(),
+                    "c:\\program files\\opera gx\\".to_string(),
                 ],
             ),
         ];
@@ -623,6 +619,7 @@ impl GuardConfig {
         directory: PathBuf,
         exe_path: PathBuf,
     ) {
+        self.remember_choice(&exe_path.to_string_lossy());
         let mut allowed = Vec::new();
         add_exe_and_updater(&exe_path, &mut allowed);
 
@@ -705,6 +702,10 @@ impl GuardConfig {
         if cfg.canary_dir.file_name().is_some_and(|name| name == OLD_MAIN_DIR) {
             cfg.canary_dir.set_file_name(MAIN_DIR);
         }
+        // Parts of paths were accepted once and matched far too much.
+        for rule in &mut cfg.protected_apps {
+            rule.allowed_executables.retain(|entry| is_absolute(entry));
+        }
         Ok((cfg, raw))
     }
 
@@ -752,55 +753,221 @@ impl GuardConfig {
 
     /// Trusted for every folder: system processes and the user's whitelist.
     pub fn is_globally_trusted(&self, exe_path_lower: &str) -> bool {
-        for trusted in &self.trusted_system_paths {
-            let t = trusted.to_lowercase();
-            if t.ends_with('\\') {
-                if exe_path_lower.starts_with(&t) {
-                    return true;
-                }
-            } else if exe_path_lower == t {
-                return true;
-            }
-        }
-
-        for user_app in &self.user_exclusions {
-            let u = user_app.to_lowercase();
-            if u.ends_with('\\') {
-                if exe_path_lower.starts_with(&u) {
-                    return true;
-                }
-            } else if exe_path_lower == u {
-                return true;
-            }
-        }
-
-        false
+        self.trusted_system_paths
+            .iter()
+            .chain(&self.user_exclusions)
+            .any(|entry| self.accepts(entry, exe_path_lower))
     }
 
     /// Allowed in at least one protected folder, not necessarily in the accessed one.
     pub fn is_allowed_in_some_app(&self, exe_path_lower: &str) -> bool {
         self.protected_apps
             .iter()
-            .any(|rule| rule.enabled && rule.allows(exe_path_lower))
+            .filter(|rule| rule.enabled)
+            .flat_map(|rule| &rule.allowed_executables)
+            .any(|entry| self.accepts(entry, exe_path_lower))
     }
 
     pub fn is_process_allowed(&self, exe_path_lower: &str, accessed_path: &Path) -> bool {
-        if self.is_globally_trusted(exe_path_lower) {
+        self.is_globally_trusted(exe_path_lower)
+            || self
+                .rule_for(accessed_path)
+                .is_some_and(|rule| rule.allowed_executables.iter().any(|e| self.accepts(e, exe_path_lower)))
+    }
+
+    /// The program lies where an allowed one should, but its signature is not the right one.
+    pub fn is_impostor(&self, exe_path_lower: &str, accessed_path: &Path) -> bool {
+        let of_rule = self.rule_for(accessed_path).map(|rule| rule.allowed_executables.as_slice());
+        !self.is_process_allowed(exe_path_lower, accessed_path)
+            && self
+                .user_exclusions
+                .iter()
+                .chain(of_rule.unwrap_or_default())
+                .any(|entry| entry_covers(entry, exe_path_lower))
+    }
+
+    fn rule_for(&self, accessed_path: &Path) -> Option<&ProtectedAppRule> {
+        let accessed = normalize_path_key(accessed_path);
+        self.protected_apps
+            .iter()
+            .find(|rule| rule.enabled && is_inside(&accessed, &normalize_path_key(&rule.directory)))
+    }
+
+    /// Whether `entry` of a list of allowed programs lets this one through. Where any program can
+    /// write, the right place is not enough: the publisher has to be right as well.
+    fn accepts(&self, entry: &str, exe_path_lower: &str) -> bool {
+        if !entry_covers(entry, exe_path_lower) {
+            return false;
+        }
+        if is_admin_only(exe_path_lower) {
             return true;
         }
-        let accessed_lower = normalize_path_key(accessed_path);
-        for rule in &self.protected_apps {
-            if !rule.enabled {
-                continue;
-            }
-            let rule_dir_lower = normalize_path_key(&rule.directory);
-            if !rule_dir_lower.is_empty() && accessed_lower.starts_with(&rule_dir_lower) {
-                return rule.allows(exe_path_lower);
+        let known = self.publishers.get(&entry.to_lowercase());
+        let wanted = known.map(Vec::as_slice).unwrap_or_default();
+        // A folder may hold nothing but data, so a program without a signature does not belong
+        // there unless such programs were found in it.
+        let strict = known.is_none() && entry.ends_with('\\');
+        if wanted.iter().any(|name| name == ANY_PUBLISHER) {
+            return true;
+        }
+        match signature::check(exe_path_lower) {
+            Signature::Broken => false,
+            Signature::Valid(name) if strict => !is_microsoft(&name),
+            Signature::Valid(name) => wanted.is_empty() || wanted.contains(&name),
+            Signature::Unsigned | Signature::Unknown => wanted.is_empty() && !strict,
+        }
+    }
+
+    /// The user picked this very file, so it is accepted as it is now; from here on the publisher
+    /// must stay the same.
+    fn remember_choice(&mut self, exe_path: &str) {
+        let publishers = match signature::check(exe_path) {
+            Signature::Valid(name) => vec![name],
+            Signature::Broken => vec![ANY_PUBLISHER.to_string()],
+            Signature::Unsigned | Signature::Unknown => Vec::new(),
+        };
+        self.publishers.insert(exe_path.to_lowercase(), publishers);
+    }
+
+    pub fn trust_program(&mut self, exe_path: &str) {
+        self.remember_choice(exe_path);
+        if !self.user_exclusions.iter().any(|e| e.eq_ignore_ascii_case(exe_path)) {
+            self.user_exclusions.push(exe_path.to_string());
+        }
+    }
+
+    pub fn allow_in_app(&mut self, idx: usize, exe_path: &str) {
+        self.remember_choice(exe_path);
+        let entry = exe_path.to_lowercase();
+        if let Some(rule) = self.protected_apps.get_mut(idx) {
+            if !rule.allowed_executables.contains(&entry) {
+                rule.allowed_executables.push(entry);
             }
         }
-
-        false
     }
+
+    /// Finds out who publishes the allowed programs for which that is not known yet. Slow, as it
+    /// reads the programs. `again`: also look at those that had no signature so far.
+    pub fn find_publishers(&self, again: bool) -> Vec<(String, Vec<String>)> {
+        let mut found: Vec<(String, Vec<String>)> = Vec::new();
+        let rules = self.protected_apps.iter().filter(|rule| rule.enabled);
+        for entry in self.user_exclusions.iter().chain(rules.flat_map(|r| &r.allowed_executables)) {
+            let entry = entry.to_lowercase();
+            let known = self.publishers.get(&entry);
+            if known.is_some_and(|names| !again || !names.is_empty())
+                || found.iter().any(|(other, _)| *other == entry)
+                || !is_absolute(&entry)
+                || is_admin_only(&entry)
+                || !Path::new(&entry).exists()
+            {
+                continue;
+            }
+            let is_folder = entry.ends_with('\\');
+            let programs = if is_folder { programs_in(Path::new(&entry)) } else { vec![PathBuf::from(&entry)] };
+            let mut names = Vec::new();
+            let mut unclear = programs.is_empty();
+            for program in programs {
+                match signature::check(&program.to_string_lossy()) {
+                    Signature::Valid(name) if is_folder && is_microsoft(&name) => unclear = true,
+                    Signature::Valid(name) if !names.contains(&name) => names.push(name),
+                    Signature::Broken | Signature::Unknown => unclear = true,
+                    _ => {}
+                }
+            }
+            if !(names.is_empty() && (unclear || known.is_some())) {
+                found.push((entry, names));
+            }
+        }
+        found
+    }
+}
+
+/// Stands for "whoever": the user allowed a file whose signature is broken.
+const ANY_PUBLISHER: &str = "*";
+
+/// Many programs bring parts by Microsoft along. Accepting that name for a whole folder would let
+/// in a copy of PowerShell.
+fn is_microsoft(publisher: &str) -> bool {
+    publisher.starts_with("Microsoft")
+}
+
+fn is_absolute(entry: &str) -> bool {
+    entry.as_bytes().get(1..3) == Some(br":\")
+}
+
+/// Entries are the full path of a program, a folder ending in `\`, or, for the changing folder
+/// names of Store apps, the beginning of a path ending in `*`.
+fn entry_covers(entry: &str, exe_path_lower: &str) -> bool {
+    let entry = entry.to_lowercase();
+    if !is_absolute(&entry) {
+        return false;
+    }
+    match entry.strip_suffix('*') {
+        Some(start) => is_admin_only(&entry) && exe_path_lower.starts_with(start),
+        None if entry.ends_with('\\') => exe_path_lower.starts_with(&entry),
+        None => exe_path_lower == entry,
+    }
+}
+
+/// `path` is `dir` or lies in it; both without a closing backslash.
+fn is_inside(path: &str, dir: &str) -> bool {
+    !dir.is_empty()
+        && path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+/// Folders in which only administrators can put programs.
+fn is_admin_only(path_lower: &str) -> bool {
+    static DIRS: OnceLock<Vec<String>> = OnceLock::new();
+    let dirs = DIRS.get_or_init(|| {
+        let var = |name: &str, default: &str| {
+            std::env::var(name).unwrap_or_else(|_| default.to_string()).to_lowercase()
+        };
+        let windows = var("SystemRoot", r"C:\Windows");
+        vec![
+            var("ProgramFiles", r"C:\Program Files"),
+            var("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            format!(r"{windows}\explorer.exe"),
+            format!(r"{windows}\system32"),
+            format!(r"{windows}\syswow64"),
+            format!(r"{}\microsoft\windows defender\platform", var("ProgramData", r"C:\ProgramData")),
+        ]
+    });
+    // These few below System32 can be written to by everybody.
+    let open = [r"\system32\tasks\", r"\system32\spool\", r"\system32\com\dmp\", r"\syswow64\tasks\", r"\syswow64\com\dmp\"];
+    dirs.iter().any(|dir| is_inside(path_lower.trim_end_matches('\\'), dir))
+        && !open.iter().any(|part| path_lower.contains(part))
+}
+
+/// Programs in a folder and one level below, the folder itself first; enough to learn the name of
+/// the publisher.
+fn programs_in(dir: &Path) -> Vec<PathBuf> {
+    const MAX_PROGRAMS: usize = 12;
+    const MAX_SIZE: u64 = 64 << 20;
+    let mut found = Vec::new();
+    let mut below = Vec::new();
+    let mut list = |dir: &Path, below: Option<&mut Vec<PathBuf>>| {
+        let mut subdirs = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                subdirs.push(path);
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && meta.len() <= MAX_SIZE {
+                found.push(path);
+            }
+        }
+        if let Some(below) = below {
+            *below = subdirs;
+        }
+    };
+    list(dir, Some(&mut below));
+    for subdir in &below {
+        list(subdir, None);
+    }
+    found.truncate(MAX_PROGRAMS);
+    found
 }
 
 fn normalize_path_key(p: &Path) -> String {
@@ -966,6 +1133,141 @@ mod tests {
         cfg.freeze_in_protected_apps = true;
         cfg.response_mode = ResponseMode::Alert;
         assert_eq!(cfg.response_for(true), ResponseMode::Alert);
+    }
+
+    fn rule(directory: &str, allowed: &[&str]) -> ProtectedAppRule {
+        ProtectedAppRule {
+            name: "App".into(),
+            category: "Игры".into(),
+            enabled: true,
+            is_custom: false,
+            directory: directory.into(),
+            allowed_executables: allowed.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn only_the_exact_path_is_allowed() {
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.protected_apps.push(rule(
+            r"C:\Data\App",
+            &[
+                r"c:\program files\app\app.exe",
+                r"c:\program files\suite\",
+                r"c:\program files\windowsapps\maker.app_*",
+                r"c:\users\*",
+                r"\app.exe",
+            ],
+        ));
+        let file = Path::new(r"C:\Data\App\key");
+        for exe in [
+            r"c:\program files\app\app.exe",
+            r"c:\program files\suite\bin\tool.exe",
+            r"c:\program files\windowsapps\maker.app_1.2_x64\app.exe",
+        ] {
+            assert!(cfg.is_process_allowed(exe, file), "{exe}");
+        }
+        for exe in [
+            // All of these contain an allowed path or a part of one.
+            r"c:\users\me\program files\app\app.exe",
+            r"c:\program files\app\app.exe.exe",
+            r"c:\program files\suite2\tool.exe",
+            r"c:\users\me\windowsapps\maker.app_1\app.exe",
+            r"c:\temp\app.exe",
+        ] {
+            assert!(!cfg.is_process_allowed(exe, file), "{exe}");
+        }
+        // A neighbour folder with a similar name is not the guarded one.
+        let neighbour = Path::new(r"C:\Data\App2\key");
+        assert!(!cfg.is_process_allowed(r"c:\program files\app\app.exe", neighbour));
+    }
+
+    #[test]
+    fn where_anybody_can_write_the_publisher_must_match() {
+        let dir = temp_dir("publisher");
+        let (good, other) = (dir.join("good.exe"), dir.join("other.exe"));
+        let mut bytes = crate::signature::tests::signed_program();
+        fs::write(&good, &bytes).unwrap();
+        fs::copy(std::env::current_exe().unwrap(), &other).unwrap();
+        let low = |path: &Path| path.to_string_lossy().to_lowercase();
+        let folder = format!("{}\\", low(&dir));
+        let file = Path::new(r"C:\Data\App\key");
+
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.protected_apps.push(rule(r"C:\Data\App", &[&low(&good), &low(&other)]));
+        for (entry, names) in cfg.find_publishers(false) {
+            cfg.publishers.insert(entry, names);
+        }
+        assert_eq!(cfg.publishers[&low(&good)], ["Microsoft Corporation"]);
+        assert!(cfg.publishers[&low(&other)].is_empty());
+        assert!(cfg.find_publishers(true).is_empty());
+        assert!(cfg.is_process_allowed(&low(&good), file));
+        assert!(cfg.is_process_allowed(&low(&other), file));
+
+        // Malware takes the place of the signed program.
+        fs::copy(&other, &good).unwrap();
+        assert!(!cfg.is_process_allowed(&low(&good), file));
+        assert!(cfg.is_impostor(&low(&good), file));
+        assert!(!cfg.is_impostor(r"c:\elsewhere.exe", file));
+
+        // A signed program that was tampered with is refused even if nothing was noted for it.
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&other, &bytes).unwrap();
+        assert!(!cfg.is_process_allowed(&low(&other), file));
+        // Unless the user says so.
+        cfg.trust_program(&other.to_string_lossy());
+        assert!(cfg.is_process_allowed(&low(&other), file));
+
+        // In an allowed folder, Microsoft's name says nothing about whose folder it is.
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.protected_apps.push(rule(r"C:\Data\App", &[&folder]));
+        bytes[middle] ^= 1;
+        fs::write(&good, &bytes).unwrap();
+        fs::remove_file(&other).unwrap();
+        assert!(cfg.find_publishers(false).is_empty());
+        assert!(!cfg.is_process_allowed(&low(&good), file));
+        // Nor does a program without a signature belong in a folder where none was found.
+        fs::copy(std::env::current_exe().unwrap(), &other).unwrap();
+        assert!(!cfg.is_process_allowed(&low(&other), file));
+        // An application that comes without signatures works all the same.
+        fs::remove_file(&good).unwrap();
+        for (entry, names) in cfg.find_publishers(false) {
+            cfg.publishers.insert(entry, names);
+        }
+        assert!(cfg.publishers[&folder].is_empty());
+        assert!(cfg.is_process_allowed(&low(&other), file));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Prints what the check says about the programs of a real settings file.
+    #[test]
+    #[ignore = "looks at the programs on this computer; needs VIGIL_CHECK_CONFIG"]
+    fn show_real_programs() {
+        let raw = fs::read_to_string(std::env::var("VIGIL_CHECK_CONFIG").unwrap()).unwrap();
+        let mut cfg: GuardConfig = toml::from_str(&raw).unwrap();
+        cfg.scan_and_sync_installed_apps();
+        let start = std::time::Instant::now();
+        let found = cfg.find_publishers(true);
+        println!("publishers found in {:?}", start.elapsed());
+        for (entry, names) in found {
+            println!("  {entry} -> {names:?}");
+            cfg.publishers.insert(entry, names);
+        }
+        for exe in std::env::var("VIGIL_CHECK_PROGRAMS").unwrap().split('|') {
+            let low = exe.to_lowercase();
+            let start = std::time::Instant::now();
+            let signature = signature::check(&low);
+            let (first, start) = (start.elapsed(), std::time::Instant::now());
+            signature::check(&low);
+            println!("{exe}\n  {signature:?} in {first:?}, again {:?}", start.elapsed());
+            for rule in cfg.protected_apps.iter().filter(|r| r.enabled) {
+                let file = rule.directory.join("x");
+                if cfg.is_process_allowed(&low, &file) || cfg.is_impostor(&low, &file) {
+                    println!("  {}: allowed {}", rule.name, cfg.is_process_allowed(&low, &file));
+                }
+            }
+        }
     }
 
     fn temp_dir(name: &str) -> PathBuf {
