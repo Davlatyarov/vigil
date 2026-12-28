@@ -86,8 +86,26 @@ impl IncidentStore {
     }
 }
 
+/// Only to name them in the journal: the data of all extensions is guarded.
+const EXTENSIONS: [(&str, &str); 8] = [
+    ("nkbihfbeogaeaoehlefnkodbefgpgknn", "MetaMask"),
+    ("bfnaelmomeimhlpmgjnjophhpkkoljpa", "Phantom"),
+    ("hnfanknocfeofbddgcijnmhnfnkdnaad", "Coinbase Wallet"),
+    ("egjidjbpglichdcondbcbdnbeeppgdph", "Trust Wallet"),
+    ("ibnejdfjmmkpcnlpebklmnkoeoihofec", "TronLink"),
+    ("mcohilncbfahbmgdjkbpemcciiolgcge", "OKX Wallet"),
+    ("fhbohimaelbohpjbbldcngcnapndodjp", "Binance Wallet"),
+    ("nngceckbapebfimnlniiiahkandclblb", "Bitwarden"),
+];
+
 pub fn classify_target_category(target_path: &Path) -> String {
     let lower = target_path.to_string_lossy().to_lowercase();
+    if crate::canary::is_extension_data(target_path) {
+        return match EXTENSIONS.iter().find(|(id, _)| lower.contains(id)) {
+            Some((_, name)) => format!("Защита расширения {name}"),
+            None => "Защита расширений браузера".to_string(),
+        };
+    }
     if lower.contains("tdata") || lower.contains("telegram") {
         "Защита сессии Telegram".to_string()
     } else if lower.contains("discord") {

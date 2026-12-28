@@ -125,6 +125,24 @@ pub fn cover_single_files(files: &[PathBuf]) -> bool {
     files.iter().fold(true, |all, file| all & (sacl::add_rule(file).is_ok() || !file.exists()))
 }
 
+/// Makes sure that each of these folders has its rule and that everything in it follows.
+pub fn cover_folders(dirs: &[PathBuf]) -> bool {
+    fn files_in(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && depth > 0 => files_in(&entry.path(), depth - 1, out),
+                Ok(kind) if kind.is_file() => out.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    dirs.iter().fold(true, |all, dir| {
+        let mut files = Vec::new();
+        files_in(dir, 4, &mut files);
+        all & ((sacl::add_rule(dir).is_ok() && cover_files(dir, &files)) || !dir.exists())
+    })
+}
+
 /// Makes sure that reads of these files in `dir` are logged, including files and subfolders that do
 /// not take over the rule by themselves.
 pub fn cover_files(dir: &Path, files: &[PathBuf]) -> bool {

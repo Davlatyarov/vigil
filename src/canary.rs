@@ -108,7 +108,22 @@ pub fn is_browser_secret(path: &Path) -> bool {
         .is_some_and(|name| BROWSER_SECRETS.iter().any(|secret| name.eq_ignore_ascii_case(secret)))
 }
 
-/// Every profile is a folder in `dir`; with Opera, `dir` can be a profile itself.
+/// Where browser extensions keep their data: wallets their encrypted keys, password managers their
+/// vault. All extensions are covered, so that no list of wallets has to be kept up to date.
+const EXTENSION_DATA: &str = "Local Extension Settings";
+const EXTENSION_DATABASES: &str = "IndexedDB";
+const EXTENSION_DATABASE_PREFIX: &str = "chrome-extension_";
+
+/// Whether `path` is a file in one of the folders above, other than a mere log or lock.
+pub fn is_extension_data(path: &Path) -> bool {
+    let low = path.to_string_lossy().to_lowercase();
+    let inside = low.contains(r"\local extension settings\") || low.contains(r"\indexeddb\chrome-extension_");
+    let name = low.rsplit('\\').next().unwrap_or("");
+    inside && !matches!(name, "lock" | "log" | "log.old") && !path.is_dir()
+}
+
+/// Files with secrets, and whole folders of extensions. Every profile is a folder in `dir`; with
+/// Opera, `dir` can be a profile itself.
 fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
     let subdirs = fs::read_dir(dir)
         .into_iter()
@@ -126,6 +141,17 @@ fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
             let entries = fs::read_dir(place).into_iter().flatten().flatten();
             files.extend(entries.map(|e| e.path()).filter(|p| is_browser_secret(p) && p.is_file()));
         }
+        let data = profile.join(EXTENSION_DATA);
+        if data.is_dir() {
+            files.push(data);
+        }
+        let databases = fs::read_dir(profile.join(EXTENSION_DATABASES)).into_iter().flatten().flatten();
+        files.extend(
+            databases
+                .filter(|e| e.file_name().to_string_lossy().starts_with(EXTENSION_DATABASE_PREFIX))
+                .map(|e| e.path())
+                .filter(|p| p.is_dir()),
+        );
     }
     files.sort();
     files
@@ -232,6 +258,9 @@ mod tests {
             r"Profile 7\Preferences",
             r"Profile 7\Ya Passman Data",
             r"ShaderCache\Cookies",
+            r"Default\Local Extension Settings\abc\000003.log",
+            r"Default\IndexedDB\chrome-extension_abc_0.indexeddb.leveldb\000003.log",
+            r"Default\IndexedDB\https_example.com_0.indexeddb.leveldb\000003.log",
         ] {
             let path = data.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -251,7 +280,21 @@ mod tests {
         let clean = clean_win_path(&data);
         let found: Vec<_> =
             groups[0].1.iter().map(|f| f.strip_prefix(&clean).unwrap().to_str().unwrap()).collect();
-        assert_eq!(found, [r"Default\Login Data", r"Default\Network\Cookies", r"Profile 7\Ya Passman Data"]);
+        assert_eq!(
+            found,
+            [
+                r"Default\IndexedDB\chrome-extension_abc_0.indexeddb.leveldb",
+                r"Default\Local Extension Settings",
+                r"Default\Login Data",
+                r"Default\Network\Cookies",
+                r"Profile 7\Ya Passman Data"
+            ]
+        );
+        let wallet = data.join(r"Default\Local Extension Settings\abc");
+        assert!(is_extension_data(&wallet.join("000003.log")));
+        assert!(!is_extension_data(&wallet.join("LOG")));
+        assert!(!is_extension_data(&wallet));
+        assert!(!is_extension_data(&data.join(r"Default\IndexedDB\https_example.com_0.indexeddb.leveldb\000003.log")));
         fs::remove_dir_all(&dir).unwrap();
     }
 

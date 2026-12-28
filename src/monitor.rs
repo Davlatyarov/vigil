@@ -1,5 +1,7 @@
-use crate::audit::{cover_files, cover_single_files, AuditSwitch};
-use crate::canary::{clean_win_path, is_browser_secret, is_sensitive_protected_file, WatchedTargets};
+use crate::audit::{cover_files, cover_folders, cover_single_files, AuditSwitch};
+use crate::canary::{
+    clean_win_path, is_browser_secret, is_extension_data, is_sensitive_protected_file, WatchedTargets,
+};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
 use crate::sacl::enable_privilege;
@@ -245,7 +247,13 @@ impl BrowserPoll {
             self.runs += 1;
         }
         let start = Instant::now();
-        let incidents = poll_open_files(cfg, &[], &targets.browser_groups, responder, true);
+        // Folders cannot be asked about; extension data is guarded by the audit log alone.
+        let groups: Vec<(PathBuf, Vec<PathBuf>)> = targets
+            .browser_groups
+            .iter()
+            .map(|(dir, items)| (dir.clone(), items.iter().filter(|item| !item.is_dir()).cloned().collect()))
+            .collect();
+        let incidents = poll_open_files(cfg, &[], &groups, responder, true);
         self.next = Some(Instant::now() + (start.elapsed() * 19).max(Duration::from_secs(1)));
         incidents
     }
@@ -326,9 +334,11 @@ struct AuditedDir {
     probe: String,
     probed_at: Option<Instant>,
     confirmed_at: Option<Instant>,
-    /// Browsers: the rule is set on these files only, not on the folder, where the browser's own
+    /// Browsers: the rule is set on these files and extension folders only, not on the whole folder, where the browser's own
     /// work would fill the log.
     only_files: Option<Vec<PathBuf>>,
+    /// When all the files in the extension folders were last looked at, and whether they are covered.
+    folders_checked: Option<(Instant, bool)>,
 }
 
 impl AuditedDir {
@@ -362,7 +372,17 @@ impl AuditedDir {
             .cloned()
             .collect();
         self.rule_ok = match &self.only_files {
-            Some(files) => cover_single_files(files),
+            Some(items) => {
+                let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) =
+                    items.iter().cloned().partition(|item| item.is_dir());
+                // New files take the rule over from their folder by themselves.
+                let fresh = matches!(self.folders_checked, Some((at, true)) if at.elapsed() < Self::REPEAT);
+                let folders_ok = fresh || cover_folders(&dirs);
+                if !fresh {
+                    self.folders_checked = Some((Instant::now(), folders_ok));
+                }
+                cover_single_files(&files) && folders_ok
+            }
             None => cover_files(&dir, &files),
         };
         self.probe.clear();
@@ -508,6 +528,7 @@ impl KernelAuditWatcher {
                 rule_ok: false,
                 probe: String::new(),
                 probed_at: None,
+                folders_checked: None,
                 confirmed_at: None,
             }));
         }
@@ -525,6 +546,7 @@ impl KernelAuditWatcher {
                     self.switch.remove_rules(&gone);
                     *files = now.to_vec();
                     audited.probed_at = None;
+                    audited.folders_checked = None;
                 }
             }
             audited.probe_if_due(targets);
@@ -575,7 +597,7 @@ impl KernelAuditWatcher {
                     .iter()
                     .find(|(prefix, _)| obj_lower.starts_with(prefix))
                     .is_some_and(|(_, browser)| {
-                        if *browser { is_browser_secret(obj_path) } else { is_sensitive_protected_file(obj_path) }
+                        if *browser { is_browser_secret(obj_path) || is_extension_data(obj_path) } else { is_sensitive_protected_file(obj_path) }
                     });
 
             if is_canary_hit || is_protected_hit {
@@ -837,6 +859,9 @@ mod tests {
         let (secret, history) = (profile.join(r"Network\Cookies"), profile.join("History"));
         std::fs::write(&secret, "fake").unwrap();
         std::fs::write(&history, "fake").unwrap();
+        let wallet = profile.join(r"Local Extension Settings\nkbihfbeogaeaoehlefnkodbefgpgknn\000003.log");
+        std::fs::create_dir_all(wallet.parent().unwrap()).unwrap();
+        std::fs::write(&wallet, "fake").unwrap();
         assert!(enable_privilege());
 
         let mut cfg = GuardConfig::bare_for_tests();
@@ -874,17 +899,27 @@ mod tests {
         let of_history = read_by_stranger(&history, Duration::from_secs(3));
         let of_secret = read_by_stranger(&secret, Duration::from_secs(8));
         let of_later = read_by_stranger(&later, Duration::from_secs(8));
+        // A file that the wallet creates later, as it does all the time.
+        let newer = wallet.with_file_name("000004.log");
+        std::fs::write(&newer, "fake").unwrap();
+        let of_wallet = (
+            read_by_stranger(&wallet, Duration::from_secs(8)),
+            read_by_stranger(&newer, Duration::from_secs(8)),
+        );
         let confirmed = watcher.covers_browsers();
         watcher.shut_down();
-        let left = crate::sacl::read(&secret).unwrap() + &crate::sacl::read(&later).unwrap();
+        let left: String =
+            [&secret, &later, &wallet, &newer].map(|f| crate::sacl::read(f).unwrap()).concat();
+        let log = std::fs::read_to_string(&cfg.log_file).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
-        assert_eq!((of_history, of_secret, of_later, confirmed), (0, 1, 1, true));
+        assert_eq!((of_history, of_secret, of_later, of_wallet, confirmed), (0, 1, 1, (1, 1), true));
+        assert!(log.contains("MetaMask"), "{log}");
         assert!(!left.contains('('), "{left}");
     }
 
     /// Watches the real browsers of this computer for a while without touching any program.
     #[test]
-    #[ignore = "needs admin rights and VIGIL_CHECK_CONFIG; briefly sets audit rules on browser files"]
+    #[ignore = "needs admin rights and VIGIL_CHECK_CONFIG; briefly sets audit rules on the data of browser extensions"]
     fn show_who_reads_browser_files() {
         let path = PathBuf::from(std::env::var("VIGIL_CHECK_CONFIG").unwrap());
         let base = path.parent().unwrap().to_path_buf();
@@ -892,44 +927,48 @@ mod tests {
         cfg.response_mode = crate::config::ResponseMode::Alert;
         cfg.log_file = base.join("browsers.log");
         cfg.protected_apps.retain(|r| r.is_browser());
+        // An installed Vigil reads a byte of its guarded files now and then.
+        cfg.user_exclusions.push(r"C:\Program Files\Vigil\Vigil.exe".into());
         for r in &cfg.protected_apps {
             println!("{} on={} {} {:?}", r.name, r.enabled, r.directory.display(), r.allowed_executables);
         }
         let start = Instant::now();
-        let groups = crate::canary::collect_browser_groups(&cfg);
-        println!("files {:?} found in {:?}", groups.iter().map(|g| g.1.len()).collect::<Vec<_>>(), start.elapsed());
-        let targets = WatchedTargets { browser_groups: groups, ..Default::default() };
+        let mut groups = crate::canary::collect_browser_groups(&cfg);
+        println!("items {:?} found in {:?}", groups.iter().map(|g| g.1.len()).collect::<Vec<_>>(), start.elapsed());
+        // An installed Vigil guards the other files already and would stop this test for reading one.
+        for (_, items) in &mut groups {
+            items.retain(|item| item.is_dir());
+        }
+        let covered = || {
+            let folders = groups.iter().flat_map(|(_, items)| items);
+            let inside = folders.clone().filter(|d| d.ends_with("Local Extension Settings")).flat_map(|d| {
+                let subdirs = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+                subdirs.flat_map(|s| std::fs::read_dir(s).into_iter().flatten().flatten().map(|e| e.path()))
+            });
+            let all: Vec<PathBuf> = folders.cloned().chain(inside).collect();
+            let with_rule =
+                all.iter().filter(|f| crate::sacl::read(f).is_ok_and(|s| s.contains(";WD)"))).count();
+            (with_rule, all.len())
+        };
         assert!(enable_privilege());
+        let before = covered();
+        let targets = WatchedTargets { browser_groups: groups.clone(), ..Default::default() };
+        let start = Instant::now();
         let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
+        println!("rules set in {:?}", start.elapsed());
+        let during = covered();
         let mut r = IncidentResponder::new(None);
         let (start, mut hits) = (Instant::now(), 0);
-        let mut poll = BrowserPoll::default();
-        while start.elapsed() < Duration::from_secs(30) {
-            hits += poll.run_if_due(&cfg, &targets, &mut r, watcher.covers_browsers());
+        while start.elapsed() < Duration::from_secs(40) {
             watcher.sync_watched_prefixes(&cfg, &targets);
             hits += watcher.poll_security_events(&cfg, &mut r);
             std::thread::sleep(Duration::from_millis(140));
         }
-        println!("audit confirmed {}, incidents {hits}, polls {}", watcher.covers_browsers(), poll.runs);
-        // Without admin rights there is nothing but polling.
-        let (start, mut spent) = (Instant::now(), Duration::ZERO);
-        poll = BrowserPoll::default();
-        while start.elapsed() < Duration::from_secs(20) {
-            let at = Instant::now();
-            hits += poll.run_if_due(&cfg, &targets, &mut r, false);
-            spent += at.elapsed();
-            std::thread::sleep(Duration::from_millis(140));
-        }
-        println!("polling only: incidents {hits}, polls {}, {spent:?} of 20 s", poll.runs);
         watcher.shut_down();
-        let left = targets
-            .browser_groups
-            .iter()
-            .flat_map(|(_, files)| files)
-            .filter(|f| crate::sacl::read(f).is_ok_and(|s| s.contains(";WD)")))
-            .count();
-        println!("rules left behind {left}");
+        let after = covered();
+        println!("with a rule before {before:?}, during {during:?}, after {after:?}; incidents {hits}");
         println!("{}", std::fs::read_to_string(&cfg.log_file).unwrap_or_default());
-        assert_eq!((left, hits), (0, 0));
+        assert!(during.0 + 5 >= during.1, "files come and go, but most must be covered");
+        assert_eq!((after.0, hits), (before.0, 0));
     }
 }
