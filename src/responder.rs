@@ -95,7 +95,11 @@ impl IncidentResponder {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| resolved_path.clone());
-        let category = classify_target_category(target_file);
+        let category = if is_protected_app {
+            classify_target_category(target_file)
+        } else {
+            crate::decoys::category(target_file).to_string()
+        };
         let status_label = status.label_ru();
 
         let rec = IncidentRecord {

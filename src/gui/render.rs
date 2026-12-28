@@ -639,13 +639,13 @@ fn traps(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Rect
     for (title, desc, on, act) in [
         (
             "Криптокошельки",
-            "Поддельные ключи и seed-фразы Exodus и MetaMask",
+            "Поддельные ключи и фразы восстановления",
             cfg.decoy_wallets,
             UiAction::ToggleDecoyWallets,
         ),
         (
             "Пароли и токены",
-            "Поддельные таблицы с логинами и секретными ключами",
+            "Поддельные логины, секретные ключи и пароли браузера",
             cfg.decoy_credentials,
             UiAction::ToggleDecoyCredentials,
         ),
@@ -654,6 +654,12 @@ fn traps(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Rect
             "Поддельная папка с сессией Telegram",
             cfg.decoy_telegram,
             UiAction::ToggleDecoyTelegram,
+        ),
+        (
+            "Ловушки среди программ",
+            "В папках старых кошельков и браузеров, которые вирусы проверяют",
+            cfg.decoys_among_programs,
+            UiAction::ToggleProgramDecoys,
         ),
         (
             "Ловушка в «Документах»",

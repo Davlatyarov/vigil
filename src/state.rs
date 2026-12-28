@@ -1,5 +1,5 @@
 use crate::autostart::{current_user_sid, is_autostart_enabled, set_autostart};
-use crate::canary::{collect_protected_groups, deploy_and_collect_targets, WatchedTargets};
+use crate::canary::{deploy_and_collect_targets, WatchedTargets};
 use crate::clipper::ClipperShield;
 use crate::config::GuardConfig;
 use crate::incidents::IncidentStore;
@@ -84,12 +84,14 @@ impl AppContext {
         self.request_gui_repaint();
     }
 
-    /// Finds files that appeared in the guarded folders since the last look.
-    pub fn refresh_protected_files(&self) {
+    /// Finds files that appeared in the guarded folders since the last look, and puts back decoys
+    /// that somebody deleted.
+    pub fn refresh_targets(&self) {
         // Holding the settings keeps `update_config` from storing a newer list in between.
         let cfg = self.config.read().unwrap();
-        let groups = collect_protected_groups(&cfg);
-        self.targets.write().unwrap().protected_groups = groups;
+        if let Ok(targets) = deploy_and_collect_targets(&cfg, &self.base_dir) {
+            *self.targets.write().unwrap() = targets;
+        }
     }
 
     pub fn request_gui_repaint(&self) {
@@ -131,12 +133,7 @@ impl AppContext {
         // Ensure protection is enabled and at least one decoy exists
         let decoy_opt = {
             let targets = self.targets.read().unwrap();
-            targets
-                .canary_files
-                .iter()
-                .find(|p| p.to_string_lossy().contains("Telegram_Profile_Decoy"))
-                .or_else(|| targets.canary_files.first())
-                .cloned()
+            targets.test_decoy().cloned()
         };
 
         let Some(decoy_file) = decoy_opt else {

@@ -103,6 +103,7 @@ enum UiAction {
     ToggleDecoyCredentials,
     ToggleDecoyTelegram,
     ToggleDocumentsBaits,
+    ToggleProgramDecoys,
     OpenDecoysFolder,
 
     // Incidents & Right-Click Whitelisting
@@ -841,6 +842,9 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::ToggleDocumentsBaits => {
             ctx.update_config(|c| c.deploy_documents_baits = !c.deploy_documents_baits);
+        }
+        UiAction::ToggleProgramDecoys => {
+            ctx.update_config(|c| c.decoys_among_programs = !c.decoys_among_programs);
         }
         UiAction::OpenDecoysFolder => {
             if let Ok(t) = ctx.targets.read() {

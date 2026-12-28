@@ -1,9 +1,10 @@
 use crate::audit::{cover_files, AuditSwitch};
-use crate::canary::{clean_win_path, documents_decoy_dir, is_sensitive_protected_file, WatchedTargets};
+use crate::canary::{clean_win_path, is_sensitive_protected_file, WatchedTargets};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
 use crate::sacl::enable_privilege;
 use crate::state::wide_null;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::mem::zeroed;
@@ -338,7 +339,7 @@ pub struct KernelAuditWatcher {
     subscription: Option<EventSubscription>,
     switch: AuditSwitch,
     audited: Vec<AuditedDir>,
-    canary_prefixes_lower: Vec<String>,
+    canary_files_lower: HashSet<String>,
     protected_prefixes_lower: Vec<String>,
     render_buf: Vec<u16>,
 }
@@ -353,7 +354,7 @@ impl KernelAuditWatcher {
             subscription: None,
             switch: AuditSwitch::open(base_dir),
             audited: Vec::new(),
-            canary_prefixes_lower: Vec::new(),
+            canary_files_lower: HashSet::new(),
             protected_prefixes_lower: Vec::new(),
             render_buf: Vec::new(),
         };
@@ -401,14 +402,9 @@ impl KernelAuditWatcher {
     }
 
     pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, targets: &WatchedTargets) {
-        let canary_dirs: Vec<PathBuf> = std::iter::once(targets.canary_root.clone())
-            .chain(documents_decoy_dir())
-            .filter(|dir| dir.exists())
-            .collect();
-        self.canary_prefixes_lower = canary_dirs
-            .iter()
-            .map(|dir| dir.to_string_lossy().to_lowercase())
-            .collect();
+        // The files themselves, not all of the folder: other files there may belong to the user.
+        self.canary_files_lower =
+            targets.canary_files.iter().map(|file| file.to_string_lossy().to_lowercase()).collect();
         self.protected_prefixes_lower = cfg
             .protected_apps
             .iter()
@@ -420,8 +416,10 @@ impl KernelAuditWatcher {
             return;
         }
         // Folders switched on later need the audit rule too.
-        let wanted: Vec<PathBuf> = canary_dirs
-            .into_iter()
+        let wanted: Vec<PathBuf> = targets
+            .canary_dirs
+            .iter()
+            .cloned()
             .chain(cfg.protected_apps.iter().filter(|r| r.enabled).map(|r| r.directory.clone()))
             .filter(|dir| dir.exists())
             .collect();
@@ -487,11 +485,7 @@ impl KernelAuditWatcher {
                 continue;
             }
 
-            let is_canary_hit = self
-                .canary_prefixes_lower
-                .iter()
-                .any(|prefix| obj_lower.starts_with(prefix))
-                && obj_path.is_file();
+            let is_canary_hit = self.canary_files_lower.contains(&obj_lower);
 
             let is_protected_hit = !is_canary_hit
                 && self
@@ -707,11 +701,10 @@ mod tests {
         let targets = WatchedTargets {
             canary_root: clean_win_path(&decoys),
             canary_files: vec![clean_win_path(&file)],
+            canary_dirs: vec![clean_win_path(&decoys)],
             protected_groups: Vec::new(),
         };
         let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
-        // The machine's own documents decoys are not part of this test.
-        watcher.audited.retain(|a| a.dir == targets.canary_root);
         let mut r = IncidentResponder::new(None);
         let start = Instant::now();
         while !watcher.covers_everything() && start.elapsed() < Duration::from_secs(8) {

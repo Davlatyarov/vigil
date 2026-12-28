@@ -1,159 +1,41 @@
 use crate::config::GuardConfig;
+use crate::decoys::{self, Homes};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DecoyGroup {
-    Wallet,
-    Credentials,
-    Telegram,
-}
-
-struct DecoySpec {
-    group: DecoyGroup,
-    relative_path: &'static str,
-    content: &'static [u8],
-}
-
-const DECOY_SPECS: &[DecoySpec] = &[
-    DecoySpec {
-        group: DecoyGroup::Wallet,
-        relative_path: "wallets/wallet_keystore_backup.json",
-        content: br#"{
-  "version": 3,
-  "id": "00000000-canary-decoy-0000-000000000001",
-  "note": "SYNTHETIC_CANARY_HONEYFILE_DO_NOT_ACCESS",
-  "crypto": {
-    "cipher": "aes-128-ctr",
-    "ciphertext": "decoy0000canary0000tripwire0000marker0000"
-  }
-}"#,
-    },
-    DecoySpec {
-        group: DecoyGroup::Wallet,
-        relative_path: "wallets/recovery_phrase_notes.txt",
-        content: b"# CANARY_TRIPWIRE_DECOY_FILE\nwallet_recovery_placeholder: alpha bravo charlie delta echo foxtrot canary decoy marker\n",
-    },
-    DecoySpec {
-        group: DecoyGroup::Wallet,
-        relative_path: "wallets/exodus_seed_export.txt",
-        content: b"# CANARY_TRIPWIRE_DECOY_FILE\nexodus_vault_marker:SYNTHETIC_DECOY_WALLET_TRIPWIRE_0001\n",
-    },
-    DecoySpec {
-        group: DecoyGroup::Credentials,
-        relative_path: "credentials/saved_accounts_backup.csv",
-        content: b"service,username,credential_placeholder\nvault.example.invalid,canary_user_01,CANARY_DECOY_CREDENTIAL_MARKER_01\nexchange.example.invalid,canary_user_02,CANARY_DECOY_CREDENTIAL_MARKER_02\n",
-    },
-    DecoySpec {
-        group: DecoyGroup::Credentials,
-        relative_path: "credentials/session_tokens_backup.txt",
-        content: b"# CANARY_DECOY_TOKENS\nsession_token_placeholder=CANARY_TRIPWIRE_TOKEN_DO_NOT_USE_0001\n",
-    },
-    DecoySpec {
-        group: DecoyGroup::Credentials,
-        relative_path: "credentials/production_keys.env",
-        content: b"# CANARY_DECOY_ENV\nAPI_SECRET_PLACEHOLDER=CANARY_DECOY_API_MARKER_000000\n",
-    },
-    DecoySpec {
-        group: DecoyGroup::Telegram,
-        relative_path: "Telegram_Profile_Decoy/tdata/key_datas",
-        content: b"TDF$CANARY_DECOY_SESSION_HEADER_DO_NOT_READ_00000000",
-    },
-    DecoySpec {
-        group: DecoyGroup::Telegram,
-        relative_path: "Telegram_Profile_Decoy/tdata/D877F783D5D3EF8Cs",
-        content: b"TDF$CANARY_DECOY_SESSION_PAYLOAD_MARKER_000000000000",
-    },
-];
-
 #[derive(Clone, Default)]
 pub struct WatchedTargets {
     pub canary_root: PathBuf,
+    /// Decoy files, and the folders they lie in.
     pub canary_files: Vec<PathBuf>,
+    pub canary_dirs: Vec<PathBuf>,
     pub protected_groups: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
-/// Decoys outside the main decoy folder: `Documents\Wallet_Backups_Vault`.
-pub fn documents_decoy_dir() -> Option<PathBuf> {
-    let user_profile = std::env::var("USERPROFILE").ok()?;
-    Some(PathBuf::from(user_profile).join("Documents").join("Wallet_Backups_Vault"))
+impl WatchedTargets {
+    /// The decoy that the built-in test opens.
+    pub fn test_decoy(&self) -> Option<&PathBuf> {
+        self.canary_files
+            .iter()
+            .find(|file| file.ends_with("key_datas"))
+            .or_else(|| self.canary_files.first())
+    }
 }
 
-/// Synchronizes active synthetic decoy files on disk with user settings and collects all watched targets.
+/// Brings the decoys on disk in line with the settings and collects everything to be watched.
 pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<WatchedTargets> {
-    let raw_canary_dir = cfg.resolved_canary_dir(base_dir);
-    fs::create_dir_all(&raw_canary_dir).with_context(|| {
-        format!(
-            "Failed to create canary directory: {}",
-            raw_canary_dir.display()
-        )
-    })?;
-
-    let canary_root = clean_win_path(&raw_canary_dir);
-    let mut canary_files = Vec::new();
-
-    for spec in DECOY_SPECS {
-        let enabled = match spec.group {
-            DecoyGroup::Wallet => cfg.decoy_wallets,
-            DecoyGroup::Credentials => cfg.decoy_credentials,
-            DecoyGroup::Telegram => cfg.decoy_telegram,
-        };
-
-        let full_path = canary_root.join(spec.relative_path);
-        if enabled {
-            if let Some(parent) = full_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if !full_path.exists() {
-                fs::write(&full_path, spec.content)
-                    .with_context(|| format!("Failed to create decoy file: {}", full_path.display()))?;
-            }
-            canary_files.push(clean_win_path(&full_path));
-        } else if full_path.exists() {
-            let _ = fs::remove_file(&full_path);
-        }
-    }
-
-    // Optional Documents decoy vault (`%USERPROFILE%\Documents\Crypto_Backups_Canary`)
-    if let Some(docs_bait_dir) = documents_decoy_dir() {
-        if cfg.deploy_documents_baits && (cfg.decoy_wallets || cfg.decoy_credentials) {
-            let _ = fs::create_dir_all(&docs_bait_dir);
-            let doc_wallet = docs_bait_dir.join("seed_recovery_backup.txt");
-            let doc_pass = docs_bait_dir.join("accounts_export.csv");
-            if cfg.decoy_wallets {
-                if !doc_wallet.exists() {
-                    let _ = fs::write(
-                        &doc_wallet,
-                        b"# CANARY_TRIPWIRE_DECOY_FILE\nrecovery_placeholder: alpha bravo charlie canary marker\n",
-                    );
-                }
-                if doc_wallet.exists() {
-                    canary_files.push(clean_win_path(&doc_wallet));
-                }
-            }
-            if cfg.decoy_credentials {
-                if !doc_pass.exists() {
-                    let _ = fs::write(
-                        &doc_pass,
-                        b"site,login,placeholder\nvault.example.invalid,canary_doc,CANARY_DOC_MARKER_01\n",
-                    );
-                }
-                if doc_pass.exists() {
-                    canary_files.push(clean_win_path(&doc_pass));
-                }
-            }
-        } else if docs_bait_dir.exists() {
-            let _ = fs::remove_file(docs_bait_dir.join("seed_recovery_backup.txt"));
-            let _ = fs::remove_file(docs_bait_dir.join("accounts_export.csv"));
-            let _ = fs::remove_dir(&docs_bait_dir);
-        }
-    }
-
+    let main = cfg.resolved_canary_dir(base_dir);
+    fs::create_dir_all(&main)
+        .with_context(|| format!("Не удалось создать папку ловушек: {}", main.display()))?;
+    let canary_root = clean_win_path(&main);
+    let deployed = decoys::deploy(cfg, &Homes::of_this_user(canary_root.clone()))
+        .context("Не удалось создать ловушки")?;
     Ok(WatchedTargets {
         canary_root,
-        canary_files,
+        canary_files: deployed.files,
+        canary_dirs: deployed.dirs,
         protected_groups: collect_protected_groups(cfg),
     })
 }

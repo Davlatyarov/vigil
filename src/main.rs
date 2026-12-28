@@ -6,6 +6,7 @@ mod canary;
 mod canvas;
 mod clipper;
 mod config;
+mod decoys;
 mod gui;
 mod incidents;
 mod monitor;
@@ -26,7 +27,7 @@ use crate::monitor::{is_process_elevated, poll_open_files, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
 use crate::state::{wide_null, AppContext};
 use crate::tray::{init_system_tray, send_tray_notification};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -296,7 +297,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         if current_cfg.protection_enabled {
             if is_due(last_file_list, FILE_LIST_INTERVAL) {
                 last_file_list = Some(Instant::now());
-                ctx.refresh_protected_files();
+                ctx.refresh_targets();
             }
             let targets = ctx.targets.read().unwrap().clone();
 
@@ -393,12 +394,7 @@ fn execute_self_test(
     cfg.response_mode = ResponseMode::Terminate;
     cfg.log_file = cfg.resolved_log_file(base_dir);
 
-    let decoy_target: &Path = targets
-        .canary_files
-        .iter()
-        .find(|p| p.to_string_lossy().contains("Telegram_Profile_Decoy"))
-        .or_else(|| targets.canary_files.first())
-        .expect("At least one decoy file must exist");
+    let decoy_target = targets.test_decoy().context("Все ловушки выключены")?;
 
     let escaped = decoy_target.to_string_lossy().replace('\'', "''");
     let ps_cmd = format!(

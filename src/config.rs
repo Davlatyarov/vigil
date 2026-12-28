@@ -1,3 +1,4 @@
+use crate::decoys::{MAIN_DIR, OLD_MAIN_DIR};
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,9 @@ pub struct GuardConfig {
     pub decoy_telegram: bool,
     #[serde(default)]
     pub deploy_documents_baits: bool,
+    /// Decoys in the folders of old wallets and browsers, where thieves look first.
+    #[serde(default = "default_true")]
+    pub decoys_among_programs: bool,
 
     pub log_file: PathBuf,
     #[serde(default = "default_incidents_file")]
@@ -103,7 +107,7 @@ impl Default for GuardConfig {
             protection_enabled: true,
             response_mode: ResponseMode::Terminate,
             freeze_in_protected_apps: true,
-            canary_dir: PathBuf::from("canary_decoys"),
+            canary_dir: PathBuf::from(MAIN_DIR),
             poll_interval_ms: 150,
             use_kernel_audit_when_elevated: true,
             enable_notifications: true,
@@ -113,6 +117,7 @@ impl Default for GuardConfig {
             decoy_credentials: true,
             decoy_telegram: true,
             deploy_documents_baits: false,
+            decoys_among_programs: true,
             log_file: PathBuf::from("canary_incidents.log"),
             incidents_file: default_incidents_file(),
             trusted_system_paths: vec![
@@ -695,7 +700,11 @@ impl GuardConfig {
             raw = fs::read_to_string(path);
         }
         let raw = raw.context("не удалось прочитать")?;
-        let cfg = toml::from_str(&raw).context("ошибка в тексте")?;
+        let mut cfg: Self = toml::from_str(&raw).context("ошибка в тексте")?;
+        // The old folder name gave the decoys away.
+        if cfg.canary_dir.file_name().is_some_and(|name| name == OLD_MAIN_DIR) {
+            cfg.canary_dir.set_file_name(MAIN_DIR);
+        }
         Ok((cfg, raw))
     }
 

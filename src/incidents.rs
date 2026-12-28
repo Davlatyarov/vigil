@@ -88,9 +88,7 @@ impl IncidentStore {
 
 pub fn classify_target_category(target_path: &Path) -> String {
     let lower = target_path.to_string_lossy().to_lowercase();
-    if lower.contains("telegram_profile_decoy") {
-        "Ловушка: Фейк Telegram".to_string()
-    } else if lower.contains("tdata") || lower.contains("telegram") {
+    if lower.contains("tdata") || lower.contains("telegram") {
         "Защита сессии Telegram".to_string()
     } else if lower.contains("discord") {
         "Защита токена Discord".to_string()
@@ -105,12 +103,7 @@ pub fn classify_target_category(target_path: &Path) -> String {
         || lower.contains("firefox")
     {
         "Защита сессий браузера".to_string()
-    } else if lower.contains("wallet") || lower.contains("recovery") || lower.contains("seed") {
-        "Ловушка: Криптокошелёк".to_string()
-    } else if lower.contains("credential") || lower.contains("password") || lower.contains("token")
-    {
-        "Ловушка: Пароли и Токены".to_string()
     } else {
-        "Защита программы / Ловушка".to_string()
+        "Защита программы".to_string()
     }
 }
