@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::canvas::{FontBank, OffscreenCanvas, TextAlign};
+use crate::setup::{is_installed_copy, VERSION};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
 pub const BG: u32 = 0x202020;
@@ -267,6 +268,7 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
     let inner = RectI::new(panel.x + pad, panel.y + ui.s(16), panel.w - pad * 2, panel.h - ui.s(28));
 
     let (area, content_h) = match view {
+        View::Welcome => welcome(&mut ui, ctx, inner, scroll),
         View::Overview => overview(&mut ui, ctx, inner, scroll),
         View::Apps => apps(&mut ui, ctx, inner, scroll),
         View::Traps => traps(&mut ui, ctx, inner, scroll),
@@ -408,11 +410,69 @@ fn scroll_area(ui: &mut Ui, inner: RectI, head: i32) -> RectI {
     area
 }
 
+fn welcome(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (RectI, i32) {
+    let cfg = ctx.config.read().unwrap().clone();
+    let area = scroll_area(ui, inner, 0);
+    let start = area.y - scroll;
+    let logo = ui.s(52);
+    ui.c.draw_logo(area.x, start + ui.s(4), logo);
+    let tx = area.x + logo + ui.s(18);
+    let w = area.x + area.w - tx;
+    ui.text("Vigil уже работает", RectI::new(tx, start, w, ui.s(34)), ui.f.number, TEXT);
+    let desc = "Он сидит в трее возле часов и запускается вместе с Windows";
+    ui.text(desc, RectI::new(tx, start + ui.s(34), w, ui.s(24)), ui.f.body, TEXT_MID);
+
+    // One name per program: "Google Chrome — Пароли и Куки" and the like.
+    let mut names: Vec<&str> = Vec::new();
+    for rule in cfg.protected_apps.iter().filter(|r| r.enabled && r.directory.exists()) {
+        let name = rule.name.split([',', '—', '(']).next().unwrap_or(&rule.name).trim();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let found = if names.is_empty() {
+        "Знакомых программ не нашлось. Свою можно добавить на вкладке «Защита»".to_string()
+    } else {
+        names.join(", ")
+    };
+    let mut y = ui.heading(area, start + ui.s(76), "Что важно знать");
+    for (icon, title, desc) in [
+        (I_SHIELD, "Под охраной", found.as_str()),
+        (
+            I_WARNING,
+            "Чужая программа будет заморожена",
+            "Она останется открытой, но остановится. Вернуть её или закрыть можно в журнале",
+        ),
+        (
+            I_HISTORY,
+            "Vigil может ошибиться",
+            "Если остановлена знакомая программа, нажмите на неё в журнале правой кнопкой и доверьте ей",
+        ),
+        (
+            I_INFO,
+            "Антивирус всё равно нужен",
+            "Vigil не ищет вирусы и не видит того, кто уже внедрился внутрь самого браузера",
+        ),
+    ] {
+        let r = RectI::new(area.x, y, area.w, ui.s(60));
+        ui.card(r, CARD, LINE);
+        ui.centered(icon, RectI::new(r.x + ui.s(10), r.y, ui.s(44), r.h), ui.f.icon, ACCENT);
+        let text = RectI::new(r.x + ui.s(44), r.y, r.w, r.h);
+        ui.two_lines(text, r.x + r.w - ui.s(16), title, desc);
+        y += r.h + ui.s(6);
+    }
+    y += ui.s(10);
+    let right = area.x + area.w;
+    let left = ui.button_right(right, y, "Понятно", Style::Accent, UiAction::FinishWelcome);
+    ui.button_right(left, y, "Проверить на безопасном примере", Style::Normal, UiAction::SimulateAttack);
+    (area, y + ui.s(40) - start)
+}
+
 fn overview(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (RectI, i32) {
     let cfg = ctx.config.read().unwrap().clone();
     let (decoys, protected) = {
         let t = ctx.targets.read().unwrap();
-        (t.canary_files.len(), t.protected_groups.len())
+        (t.canary_files.len(), t.protected_groups.len() + t.browser_groups.len())
     };
     let records = ctx.incidents.lock().map(|g| g.records.clone()).unwrap_or_default();
     let area = scroll_area(ui, inner, 0);
@@ -775,20 +835,27 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
     ui.page_head(inner, "Настройки", &SETTINGS_PAGES, View::General);
     let area = scroll_area(ui, inner, 52);
     let start = area.y - scroll;
+    let installed = is_installed_copy(&ctx.base_dir);
     let mut y = ui.heading(area, start, "Запуск");
-    for (title, desc, on, act) in [
-        (
-            "Запускать вместе с Windows",
-            "Программа стартует свёрнутой, значок появится возле часов",
-            admin_autostart || is_autostart_enabled(),
-            UiAction::ToggleAutostart,
-        ),
-        (
+    y = ui.switch_row(
+        area,
+        y,
+        "Запускать вместе с Windows",
+        "Программа стартует свёрнутой, значок появится возле часов",
+        admin_autostart || is_autostart_enabled(),
+        if installed { UiAction::ToggleAdminAutostart } else { UiAction::ToggleAutostart },
+    );
+    if !installed {
+        y = ui.switch_row(
+            area,
+            y,
             "Запускать с правами администратора",
             "Полная защита без запроса при каждом входе. Копия ставится в Program Files",
             admin_autostart,
             UiAction::ToggleAdminAutostart,
-        ),
+        );
+    }
+    for (title, desc, on, act) in [
         (
             "Оставлять в трее при закрытии окна",
             "Крестик прячет окно, защита продолжает работать",
@@ -808,13 +875,17 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
     );
 
     y = ui.heading(area, y + ui.s(12), "Реакция");
+    y = ui.switch_row(
+        area,
+        y,
+        "Уведомления",
+        "Показывать сообщение Windows, когда программа поймана",
+        cfg.enable_notifications,
+        UiAction::ToggleNotifications,
+    );
+
+    y = ui.heading(area, y + ui.s(12), "Для опытных");
     for (title, desc, on, act) in [
-        (
-            "Уведомления",
-            "Показывать сообщение Windows, когда программа поймана",
-            cfg.enable_notifications,
-            UiAction::ToggleNotifications,
-        ),
         (
             "В папках программ только замораживать",
             "В режиме «Завершить» ошибку можно будет исправить в журнале",
@@ -829,6 +900,17 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         ),
     ] {
         y = ui.switch_row(area, y, title, desc, on, act);
+    }
+    if installed {
+        y = ui.heading(area, y + ui.s(12), &format!("Vigil {VERSION}"));
+        y = ui.button_row(
+            area,
+            y,
+            "Удалить Vigil",
+            "Уберёт программу, ловушки и журнал, вернёт настройки Windows",
+            "Удалить",
+            UiAction::Uninstall,
+        );
     }
     (area, y - start)
 }
@@ -979,6 +1061,7 @@ mod tests {
             let fonts = FontBank::create(scale);
             let mut canvas = unsafe { OffscreenCanvas::new(std::ptr::null_mut(), w, h).unwrap() };
             for (name, view, scroll) in [
+                ("welcome", View::Welcome, 0),
                 ("overview", View::Overview, 0),
                 ("apps", View::Apps, 0),
                 ("traps", View::Traps, 0),

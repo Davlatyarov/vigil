@@ -20,6 +20,8 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 /// Log every successful read by anyone, here and in everything below.
 const OUR_RULE: &str = "AU;OICISA;CC;;;WD";
+/// The same for a single file.
+const OUR_FILE_RULE: &str = "AU;SA;CC;;;WD";
 const SDDL_REVISION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,22 +30,24 @@ pub enum Added {
     AlreadyThere,
 }
 
-pub fn add_rule(dir: &Path) -> io::Result<Added> {
-    let mut rules = explicit_rules(&read(dir)?);
-    if rules.iter().any(|rule| rule == OUR_RULE) {
+/// `path` is a folder or a single file.
+pub fn add_rule(path: &Path) -> io::Result<Added> {
+    let our_rule = if path.is_dir() { OUR_RULE } else { OUR_FILE_RULE };
+    let mut rules = explicit_rules(&read(path)?);
+    if rules.iter().any(|rule| rule == our_rule) {
         return Ok(Added::AlreadyThere);
     }
-    rules.push(OUR_RULE.to_string());
-    write(dir, &rules, false)?;
+    rules.push(our_rule.to_string());
+    write(path, &rules, false)?;
     Ok(Added::New)
 }
 
-pub fn remove_rule(dir: &Path) -> io::Result<()> {
-    let mut rules = explicit_rules(&read(dir)?);
+pub fn remove_rule(path: &Path) -> io::Result<()> {
+    let mut rules = explicit_rules(&read(path)?);
     let before = rules.len();
-    rules.retain(|rule| rule != OUR_RULE);
+    rules.retain(|rule| rule != OUR_RULE && rule != OUR_FILE_RULE);
     if rules.len() < before {
-        write(dir, &rules, false)?;
+        write(path, &rules, false)?;
     }
     Ok(())
 }

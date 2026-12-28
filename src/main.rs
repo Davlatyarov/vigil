@@ -12,19 +12,21 @@ mod incidents;
 mod monitor;
 mod responder;
 mod sacl;
+mod setup;
 mod signature;
 mod state;
 mod storage;
 mod tray;
 
 use crate::autostart::{
-    finish_admin_autostart, is_admin_autostart_enabled, migrate_legacy_autostart,
+    finish_admin_autostart, install_dir, is_admin_autostart_enabled, migrate_legacy_autostart,
     prepare_admin_autostart, remove_admin_autostart, run_admin_task, set_autostart,
 };
 use crate::canary::deploy_and_collect_targets;
 use crate::config::{GuardConfig, ResponseMode};
+use crate::decoys::Homes;
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
-use crate::monitor::{is_process_elevated, poll_open_files, KernelAuditWatcher};
+use crate::monitor::{is_process_elevated, poll_open_files, BrowserPoll, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
 use crate::state::{wide_null, AppContext};
 use crate::tray::{init_system_tray, send_tray_notification};
@@ -61,6 +63,9 @@ fn run() -> Result<()> {
 
     let base_dir = detect_app_base_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() && setup::should_offer(&base_dir) {
+        return setup::offer();
+    }
 
     let mut config_path: Option<PathBuf> = None;
     let mut mode_override: Option<ResponseMode> = None;
@@ -69,6 +74,7 @@ fn run() -> Result<()> {
     let mut start_in_background = false;
     let mut elevated_relaunch = false;
     let mut run_self_test = false;
+    let mut setup_cmd: Option<&str> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -100,12 +106,34 @@ fn run() -> Result<()> {
             "--elevated-relaunch" => {
                 elevated_relaunch = true;
             }
+            cmd @ ("--setup" | "--uninstall" | "--uninstall-now") => {
+                setup_cmd = Some(cmd);
+            }
             "--self-test" => {
                 run_self_test = true;
             }
             _ => {}
         }
         i += 1;
+    }
+
+    match setup_cmd {
+        Some("--setup") => return install(for_user.as_deref()),
+        Some("--uninstall") => return setup::offer_removal(),
+        Some(_) => return uninstall(for_user.as_deref()),
+        None => {}
+    }
+    // The installed copy cannot write to its folder without admin rights.
+    if setup::is_installed_copy(&base_dir)
+        && !is_process_elevated()
+        && !is_admin_autostart_enabled()
+        && autostart_cmd.is_none()
+        && !run_self_test
+    {
+        if post_to_running_window(WM_APP_SHOW_WINDOW, 0) {
+            return Ok(());
+        }
+        return setup::run_elevated("--elevated-relaunch");
     }
 
     let resolved_config_path = config_path.unwrap_or_else(|| base_dir.join("config.toml"));
@@ -253,7 +281,40 @@ fn install_admin_autostart(
     if !wait_for_previous_instance() {
         anyhow::bail!("Автозапуск настроен, но прежняя копия Vigil не закрылась. Перезагрузите компьютер.");
     }
-    finish_admin_autostart()
+    finish_admin_autostart()?;
+    setup::register()
+}
+
+/// The elevated half of the installation started by `setup::offer`.
+fn install(for_user: Option<&str>) -> Result<()> {
+    let mut cfg = GuardConfig::default();
+    cfg.welcome_shown = false;
+    install_admin_autostart(&cfg, &install_dir(), for_user)?;
+    for _ in 0..100 {
+        if post_to_running_window(WM_APP_SHOW_WINDOW, 0) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("Vigil установлен, но не запустился. Откройте его из меню «Пуск».")
+}
+
+fn uninstall(for_user: Option<&str>) -> Result<()> {
+    setup::check_user(for_user)?;
+    if !is_process_elevated() {
+        anyhow::bail!("Для удаления нужны права администратора.");
+    }
+    post_to_running_window(WM_CLOSE, 999);
+    if !wait_for_previous_instance() {
+        anyhow::bail!("Vigil не закрылся, поэтому ничего не удалено. Перезагрузите компьютер и попробуйте снова.");
+    }
+    let problems = setup::remove_everything(Homes::of_this_user);
+    if problems.is_empty() {
+        setup::inform("Vigil удалён.");
+        Ok(())
+    } else {
+        anyhow::bail!("Vigil удалён, но не удалось убрать: {}.", problems.join(", "))
+    }
 }
 
 fn show_error(text: &str) {
@@ -279,6 +340,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     let mut last_poll: Option<Instant> = None;
     let mut last_app_check: Option<Instant> = None;
+    let mut browser_poll = BrowserPoll::default();
     let learner = Arc::clone(&ctx);
     thread::spawn(move || learn_publishers(&learner));
     const FILE_LIST_INTERVAL: Duration = Duration::from_secs(10);
@@ -322,6 +384,12 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                     check_apps,
                 );
             }
+            browser_poll.run_if_due(
+                &current_cfg,
+                &targets,
+                &mut responder,
+                use_audit && kernel_audit.covers_browsers(),
+            );
 
             if use_audit {
                 kernel_audit.sync_watched_prefixes(&current_cfg, &targets);

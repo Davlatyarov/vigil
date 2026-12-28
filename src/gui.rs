@@ -66,6 +66,8 @@ const SIZE_MINIMIZED_VAL: usize = 1;
 /// Pages of the window. The tab "Защита" holds Apps and Traps, "Настройки" the last three.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
+    /// Shown once, after the installation.
+    Welcome,
     Overview,
     Apps,
     Traps,
@@ -131,6 +133,8 @@ enum UiAction {
     ToggleKernelAuditSetting,
     ToggleFreezeInProtectedApps,
     CreateDesktopShortcut,
+    FinishWelcome,
+    Uninstall,
 }
 
 struct HitRegion {
@@ -193,7 +197,11 @@ pub const WM_APP_SHOW_WINDOW: u32 = WM_USER + 77;
 pub fn create_and_run_gui(ctx: Arc<AppContext>, start_hidden: bool) -> Result<()> {
     let _ = GUI_CTX.set(Arc::clone(&ctx));
     let _ = RENDER_CACHE.set(Mutex::new(RendererCache::default()));
-    let _ = GUI_STATE.set(Mutex::new(GuiRuntimeState::new()));
+    let mut state = GuiRuntimeState::new();
+    if !ctx.config.read().map_or(true, |c| c.welcome_shown) {
+        state.open(View::Welcome);
+    }
+    let _ = GUI_STATE.set(Mutex::new(state));
 
     unsafe {
         let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
@@ -997,6 +1005,18 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         UiAction::ToggleFreezeInProtectedApps => {
             ctx.update_config(|c| c.freeze_in_protected_apps = !c.freeze_in_protected_apps);
         }
+        UiAction::FinishWelcome => {
+            ctx.update_config(|c| c.welcome_shown = true);
+            if let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) {
+                st.open(View::Overview);
+            }
+        }
+        UiAction::Uninstall => {
+            // A separate process: this one is closed on the way.
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe).arg("--uninstall").spawn();
+            }
+        }
         UiAction::CreateDesktopShortcut => match create_desktop_shortcut(&ctx.base_dir) {
             Ok(lnk_path) => {
                 set_flash_message(&format!("Ярлык создан: {}", lnk_path.display()));
@@ -1193,39 +1213,14 @@ fn set_flash_message(msg: &str) {
 }
 
 fn create_desktop_shortcut(base_dir: &Path) -> Result<PathBuf, String> {
-    use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let clean_exe = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
-    let user_profile = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
-    let desktop = PathBuf::from(user_profile).join("Desktop");
+    let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\"));
+    let home = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
+    let desktop = PathBuf::from(home).join("Desktop");
     for old in ["CanaryGuard.lnk", "FalconGuard.lnk"] {
         let _ = std::fs::remove_file(desktop.join(old));
     }
-    let lnk_path = desktop.join("Vigil.lnk");
-
-    let esc_lnk = lnk_path.to_string_lossy().replace('\'', "''");
-    let esc_exe = clean_exe.replace('\'', "''");
-    let esc_dir = base_dir.to_string_lossy().replace('\'', "''");
-
-    let ps = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $s = $ws.CreateShortcut('{esc_lnk}'); \
-         $s.TargetPath = '{esc_exe}'; \
-         $s.WorkingDirectory = '{esc_dir}'; \
-         $s.IconLocation = '{esc_exe},0'; \
-         $s.Description = 'Vigil: защита сессий, паролей и буфера обмена'; \
-         $s.Save()"
-    );
-
-    let out = Command::new("powershell.exe")
-        .creation_flags(0x0800_0000)
-        .args(["-WindowStyle", "Hidden", "-NoProfile", "-Command", &ps])
-        .output()
-        .map_err(|e| e.to_string())?;
-
-    if out.status.success() {
-        Ok(lnk_path)
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    let link = desktop.join("Vigil.lnk");
+    crate::setup::create_shortcut(&link, &exe, base_dir).map_err(|e| e.to_string())?;
+    Ok(link)
 }

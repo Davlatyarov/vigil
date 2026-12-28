@@ -104,6 +104,13 @@ fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
         data: APP_MANIFEST_XML.to_vec(),
     });
 
+    // RT_VERSION (16): what Explorer shows under "Details"
+    items.push(ResourceItem {
+        res_type: 16,
+        res_id: 1,
+        data: version_info(),
+    });
+
     items.sort_by_key(|it| (it.res_type, it.res_id));
 
     // Group unique resource types in ascending order
@@ -246,6 +253,68 @@ fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
     coff.extend_from_slice(&4u32.to_le_bytes());
 
     coff
+}
+
+/// One node of a VERSIONINFO tree: lengths, kind (1 = text), name, value, children.
+fn version_node(key: &str, text: bool, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let pad = |out: &mut Vec<u8>| {
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    };
+    let mut out = vec![0u8; 6];
+    out.extend(key.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    pad(&mut out);
+    out.extend_from_slice(value);
+    for child in children {
+        pad(&mut out);
+        out.extend_from_slice(child);
+    }
+    let value_len = if text { value.len() / 2 } else { value.len() };
+    let len = out.len() as u16;
+    out[0..2].copy_from_slice(&len.to_le_bytes());
+    out[2..4].copy_from_slice(&(value_len as u16).to_le_bytes());
+    out[4..6].copy_from_slice(&u16::from(text).to_le_bytes());
+    out
+}
+
+fn version_info() -> Vec<u8> {
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let part = |i: usize| version.split('.').nth(i).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+    let (high, low) = (part(0) << 16 | part(1), part(2) << 16);
+    // VS_FIXEDFILEINFO: signature, structure version, file and product version, flags mask, flags,
+    // operating system (NT, Windows), kind (program), subtype, date
+    let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, high, low, high, low, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let strings: Vec<Vec<u8>> = [
+        ("CompanyName", "Vigil"),
+        ("FileDescription", "Vigil"),
+        ("FileVersion", version.as_str()),
+        ("InternalName", "Vigil"),
+        ("OriginalFilename", "Vigil.exe"),
+        ("ProductName", "Vigil"),
+        ("ProductVersion", version.as_str()),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        let value: Vec<u8> = value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        version_node(key, true, &value, &[])
+    })
+    .collect();
+    // Language neutral text in UTF-16
+    let table = version_node("000004B0", true, &[], &strings);
+    let translation = version_node("Translation", false, &[0, 0, 0xB0, 0x04], &[]);
+    version_node(
+        "VS_VERSION_INFO",
+        false,
+        &fixed,
+        &[
+            version_node("StringFileInfo", true, &[], &[table]),
+            version_node("VarFileInfo", true, &[], &[translation]),
+        ],
+    )
 }
 
 fn push_res_dir_header(buf: &mut Vec<u8>, num_id_entries: u16) {

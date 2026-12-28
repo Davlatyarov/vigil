@@ -1,6 +1,6 @@
 [package]
 name = "vigil"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Vigil: protects sessions, passwords and the clipboard on Windows"
 

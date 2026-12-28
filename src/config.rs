@@ -30,6 +30,44 @@ pub struct ProtectedAppRule {
     pub allowed_executables: Vec<String>,
 }
 
+const BROWSERS: &str = "Браузеры";
+
+/// Antivirus programs read everything. All of these folders are closed to ordinary programs.
+const SECURITY_PROGRAMS: [&str; 11] = [
+    r"c:\program files\windows defender\",
+    r"c:\program files\kaspersky lab\",
+    r"c:\program files (x86)\kaspersky lab\",
+    r"c:\program files\eset\",
+    r"c:\program files\drweb\",
+    r"c:\program files\common files\doctor web\",
+    r"c:\program files\avast software\",
+    r"c:\program files\avg\",
+    r"c:\program files\bitdefender\",
+    r"c:\program files\malwarebytes\",
+    r"c:\program files\norton\",
+];
+
+impl ProtectedAppRule {
+    /// Browsers keep thousands of files in their folder, and other programs look into it for
+    /// harmless reasons. Only the files with secrets are guarded there.
+    pub fn is_browser(&self) -> bool {
+        self.category == BROWSERS && !self.is_custom
+    }
+}
+
+/// Rules for browsers once covered no more than the cookies of the first profile. Returns the
+/// folder with all profiles if `dir` is such an old one.
+fn browser_data_dir(dir: &Path) -> Option<PathBuf> {
+    let low = normalize_path_key(dir);
+    if low.ends_with(r"\user data\default\network") {
+        dir.ancestors().nth(2).map(Path::to_path_buf)
+    } else if low.ends_with(r"\opera stable\network") || low.ends_with(r"\opera gx stable\network") {
+        dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 fn default_category() -> String {
     "Приложения".to_string()
 }
@@ -77,6 +115,9 @@ pub struct GuardConfig {
     /// them; pressing the search button brings them back.
     #[serde(default)]
     pub removed_by_user: Vec<String>,
+    /// The page that explains Vigil after the installation.
+    #[serde(default = "default_true")]
+    pub welcome_shown: bool,
     /// Set when the settings file was unreadable; shown to the user once.
     #[serde(skip)]
     pub load_warning: Option<String>,
@@ -99,7 +140,8 @@ impl Default for GuardConfig {
     fn default() -> Self {
         let mut cfg = Self {
             protection_enabled: true,
-            response_mode: ResponseMode::Terminate,
+            // A frozen program can be brought back if Vigil was wrong.
+            response_mode: ResponseMode::Suspend,
             freeze_in_protected_apps: true,
             canary_dir: PathBuf::from(MAIN_DIR),
             poll_interval_ms: 150,
@@ -124,6 +166,7 @@ impl Default for GuardConfig {
             ],
             user_exclusions: Vec::new(),
             removed_by_user: Vec::new(),
+            welcome_shown: true,
             load_warning: None,
             protected_apps: Vec::new(),
             publishers: BTreeMap::new(),
@@ -140,7 +183,7 @@ impl GuardConfig {
     /// - Steam (`config` session & inventory tokens)
     /// - Crypto Wallets (Exodus, Electrum, Atomic Wallet, Ledger Live)
     /// - Password/FTP tools & Keys (Bitwarden, FileZilla, `.ssh`)
-    /// - Browsers (Chrome, Yandex Browser, Brave, Opera GX, Opera, Firefox — optional 1-click toggles)
+    /// - Browsers (Chrome, Yandex Browser, Brave, Opera GX, Opera)
     /// Returns the number of newly added rules.
     pub fn scan_and_sync_installed_apps(&mut self) -> usize {
         let mut added_count = 0;
@@ -441,95 +484,81 @@ impl GuardConfig {
         }
 
         // --------------------------------------------------------------------
-        // 6. Browsers (Cookies & Login Data — discovered as 1-click toggles)
+        // 6. Browsers: only the files with passwords, cookies and cards, in all profiles
         // --------------------------------------------------------------------
+        let opera = || {
+            vec![
+                format!("{local_low}\\programs\\opera\\"),
+                "c:\\program files\\opera\\".to_string(),
+                "c:\\program files\\opera gx\\".to_string(),
+            ]
+        };
+        let yandex = format!("{local_low}\\yandex\\yandexbrowser\\");
         let browser_candidates = [
             (
-                "Google Chrome — Куки и Сессии",
-                local_p
-                    .join("Google")
-                    .join("Chrome")
-                    .join("User Data")
-                    .join("Default")
-                    .join("Network"),
+                "Google Chrome — Пароли и Куки",
+                local_p.join(r"Google\Chrome\User Data"),
                 vec![
                     "c:\\program files\\google\\chrome\\".to_string(),
                     "c:\\program files (x86)\\google\\chrome\\".to_string(),
-                    format!("{local_low}\\google\\chrome\\"),
+                    format!("{local_low}\\google\\chrome\\application\\"),
                 ],
+                Some("Google LLC"),
             ),
             (
-                "Яндекс Браузер — Куки и Сессии",
-                local_p
-                    .join("Yandex")
-                    .join("YandexBrowser")
-                    .join("User Data")
-                    .join("Default")
-                    .join("Network"),
+                "Яндекс Браузер — Пароли и Куки",
+                local_p.join(r"Yandex\YandexBrowser\User Data"),
                 vec![
-                    format!("{local_low}\\yandex\\yandexbrowser\\"),
                     "c:\\program files (x86)\\yandex\\yandexbrowser\\".to_string(),
                     "c:\\program files\\yandex\\yandexbrowser\\".to_string(),
+                    format!("{yandex}application\\"),
+                    format!("{yandex}user data\\rescuetool\\"),
                 ],
+                Some("YANDEX LLC"),
             ),
             (
-                "Brave Browser — Куки и Кошелёк",
-                local_p
-                    .join("BraveSoftware")
-                    .join("Brave-Browser")
-                    .join("User Data")
-                    .join("Default")
-                    .join("Network"),
+                "Brave Browser — Пароли и Куки",
+                local_p.join(r"BraveSoftware\Brave-Browser\User Data"),
                 vec![
                     "c:\\program files\\bravesoftware\\".to_string(),
-                    format!("{local_low}\\bravesoftware\\"),
+                    format!("{local_low}\\bravesoftware\\brave-browser\\application\\"),
                 ],
+                None,
             ),
             (
-                "Opera GX — Куки и Сессии",
-                appdata_p
-                    .join("Opera Software")
-                    .join("Opera GX Stable")
-                    .join("Network"),
-                vec![
-                    format!("{local_low}\\programs\\opera gx\\"),
-                    format!("{local_low}\\programs\\opera\\"),
-                    "c:\\program files\\opera\\".to_string(),
-                    "c:\\program files\\opera gx\\".to_string(),
-                ],
+                "Opera GX — Пароли и Куки",
+                appdata_p.join(r"Opera Software\Opera GX Stable"),
+                [vec![format!("{local_low}\\programs\\opera gx\\")], opera()].concat(),
+                None,
             ),
             (
-                "Opera — Куки и Сессии",
-                appdata_p
-                    .join("Opera Software")
-                    .join("Opera Stable")
-                    .join("Network"),
-                vec![
-                    format!("{local_low}\\programs\\opera\\"),
-                    "c:\\program files\\opera\\".to_string(),
-                    "c:\\program files\\opera gx\\".to_string(),
-                ],
+                "Opera — Пароли и Куки",
+                appdata_p.join(r"Opera Software\Opera Stable"),
+                opera(),
+                None,
             ),
         ];
 
-        for (title, net_dir, allowed) in browser_candidates {
-            if net_dir.exists()
-                && self.upsert_discovered_rule(title, "Браузеры", net_dir, allowed, false)
-            {
+        for (title, data_dir, allowed, publisher) in browser_candidates {
+            if !data_dir.exists() {
+                continue;
+            }
+            if let Some(name) = publisher {
+                // Known beforehand, so it need not be learned from whatever lies there.
+                for entry in allowed.iter().filter(|entry| !is_admin_only(entry)) {
+                    self.publishers.insert(entry.clone(), vec![name.to_string()]);
+                }
+            }
+            if self.upsert_discovered_rule(title, BROWSERS, data_dir, allowed, true) {
                 added_count += 1;
             }
         }
 
-        // Auto-detect legitimate installed file managers / disk indexers (like RustyFiles, Everything, Total Commander, WizTree)
-        // so normal user file browsing does not cause false-positive kills.
+        // Known programs that look through all files. Only where no malware can take their place:
+        // others are trusted by the user, not by guesswork.
         for fm_candidate in [
-            local_p
-                .join("rustyfiles")
-                .join("current")
-                .join("rustyfiles.exe"),
             PathBuf::from("C:\\Program Files\\Everything\\Everything.exe"),
             PathBuf::from("C:\\Program Files\\WizTree\\WizTree64.exe"),
-            PathBuf::from("C:\\totalcmd\\TOTALCMD64.EXE"),
         ] {
             if fm_candidate.exists() {
                 let low = fm_candidate.to_string_lossy().to_lowercase();
@@ -705,6 +734,23 @@ impl GuardConfig {
         // Parts of paths were accepted once and matched far too much.
         for rule in &mut cfg.protected_apps {
             rule.allowed_executables.retain(|entry| is_absolute(entry));
+            if !rule.is_browser() {
+                continue;
+            }
+            if let Some(dir) = browser_data_dir(&rule.directory) {
+                rule.directory = dir;
+                rule.name = rule.name.replace("Куки и Сессии", "Пароли и Куки");
+                // Was off by default.
+                rule.enabled = true;
+                // The search adds the folders again, more narrowly; single programs were
+                // chosen by the user.
+                rule.allowed_executables.retain(|entry| entry.ends_with(".exe"));
+            }
+        }
+        for key in &mut cfg.removed_by_user {
+            if let Some(dir) = browser_data_dir(Path::new(key)) {
+                *key = normalize_path_key(&dir);
+            }
         }
         Ok((cfg, raw))
     }
@@ -757,6 +803,7 @@ impl GuardConfig {
             .iter()
             .chain(&self.user_exclusions)
             .any(|entry| self.accepts(entry, exe_path_lower))
+            || SECURITY_PROGRAMS.iter().any(|entry| entry_covers(entry, exe_path_lower))
     }
 
     /// Allowed in at least one protected folder, not necessarily in the accessed one.
@@ -1180,6 +1227,47 @@ mod tests {
         // A neighbour folder with a similar name is not the guarded one.
         let neighbour = Path::new(r"C:\Data\App2\key");
         assert!(!cfg.is_process_allowed(r"c:\program files\app\app.exe", neighbour));
+    }
+
+    #[test]
+    fn antivirus_programs_are_trusted_only_in_their_own_folder() {
+        let cfg = GuardConfig::bare_for_tests();
+        assert!(cfg.is_globally_trusted(r"c:\program files (x86)\kaspersky lab\kaspersky 21\avp.exe"));
+        assert!(!cfg.is_globally_trusted(r"c:\users\me\kaspersky lab\avp.exe"));
+        for entry in SECURITY_PROGRAMS {
+            assert!(is_admin_only(entry), "{entry}");
+        }
+    }
+
+    #[test]
+    fn old_browser_rules_grow_to_all_profiles() {
+        let dir = temp_dir("browser-rule");
+        let path = dir.join("config.toml");
+        let mut cfg = GuardConfig::bare_for_tests();
+        let mut old = rule(
+            r"C:\X\Google\Chrome\User Data\Default\Network",
+            &[r"c:\x\google\chrome\", r"c:\tools\backup.exe"],
+        );
+        old.category = BROWSERS.into();
+        old.name = "Google Chrome — Куки и Сессии".into();
+        old.enabled = false;
+        let mut own = old.clone();
+        own.is_custom = true;
+        cfg.protected_apps = vec![old, own];
+        cfg.removed_by_user = vec![r"c:\x\opera software\opera stable\network".into(), r"c:\my\network".into()];
+        cfg.save(&path).unwrap();
+
+        let (cfg, _) = GuardConfig::read(&path).unwrap();
+        let new = &cfg.protected_apps[0];
+        assert_eq!(new.directory, Path::new(r"C:\X\Google\Chrome\User Data"));
+        assert_eq!(new.name, "Google Chrome — Пароли и Куки");
+        assert_eq!(new.allowed_executables, [r"c:\tools\backup.exe"]);
+        assert!(new.enabled && new.is_browser());
+        // The user's own rule is left alone.
+        assert!(!cfg.protected_apps[1].enabled);
+        assert!(cfg.protected_apps[1].directory.ends_with("Network"));
+        assert_eq!(cfg.removed_by_user, [r"c:\x\opera software\opera stable", r"c:\my\network"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

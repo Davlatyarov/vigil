@@ -1,5 +1,5 @@
-use crate::audit::{cover_files, AuditSwitch};
-use crate::canary::{clean_win_path, is_sensitive_protected_file, WatchedTargets};
+use crate::audit::{cover_files, cover_single_files, AuditSwitch};
+use crate::canary::{clean_win_path, is_browser_secret, is_sensitive_protected_file, WatchedTargets};
 use crate::config::GuardConfig;
 use crate::responder::IncidentResponder;
 use crate::sacl::enable_privilege;
@@ -101,7 +101,7 @@ pub fn is_process_elevated() -> bool {
 }
 
 /// PIDs that have any of `files` open. One call costs about 18 ms of CPU however many files are
-/// passed, so pass them all at once.
+/// passed, so pass them all at once. With files of a running browser it takes half a second.
 pub fn find_file_users(files: &[PathBuf]) -> Vec<u32> {
     if files.is_empty() {
         return Vec::new();
@@ -198,7 +198,9 @@ pub fn poll_open_files(
     }
 
     let mut incidents = 0;
-    for file in canary_files {
+    // Mostly it is a running browser or messenger with its own files; then nobody is here.
+    let decoys_in_use = !find_file_users(canary_files).is_empty();
+    for file in canary_files.iter().filter(|_| decoys_in_use) {
         for pid in find_file_users(std::slice::from_ref(file)) {
             if responder.evaluate_and_respond(cfg, pid, None, file, "RestartManager", false) {
                 incidents += 1;
@@ -213,6 +215,40 @@ pub fn poll_open_files(
         }
     }
     incidents
+}
+
+/// Looks who has the files of browsers open. That is slow while a browser runs, so it is done only
+/// where the audit log does not report reads, and takes up a twentieth of the time at most.
+#[derive(Default)]
+pub struct BrowserPoll {
+    next: Option<Instant>,
+    #[cfg(test)]
+    runs: u32,
+}
+
+impl BrowserPoll {
+    pub fn run_if_due(
+        &mut self,
+        cfg: &GuardConfig,
+        targets: &WatchedTargets,
+        responder: &mut IncidentResponder,
+        covered_by_audit: bool,
+    ) -> usize {
+        if covered_by_audit
+            || targets.browser_groups.is_empty()
+            || self.next.is_some_and(|at| Instant::now() < at)
+        {
+            return 0;
+        }
+        #[cfg(test)]
+        {
+            self.runs += 1;
+        }
+        let start = Instant::now();
+        let incidents = poll_open_files(cfg, &[], &targets.browser_groups, responder, true);
+        self.next = Some(Instant::now() + (start.elapsed() * 19).max(Duration::from_secs(1)));
+        incidents
+    }
 }
 
 /// Pull subscription: Windows signals an event when something arrives, so an idle check costs
@@ -290,6 +326,9 @@ struct AuditedDir {
     probe: String,
     probed_at: Option<Instant>,
     confirmed_at: Option<Instant>,
+    /// Browsers: the rule is set on these files only, not on the folder, where the browser's own
+    /// work would fill the log.
+    only_files: Option<Vec<PathBuf>>,
 }
 
 impl AuditedDir {
@@ -307,7 +346,9 @@ impl AuditedDir {
     }
 
     fn probe_if_due(&mut self, targets: &WatchedTargets) {
-        let interval = if self.is_confirmed() { Self::REPEAT } else { Self::RETRY };
+        // A replaced file loses its own rule, so those are looked at more often.
+        let interval =
+            if self.is_confirmed() && self.only_files.is_none() { Self::REPEAT } else { Self::RETRY };
         if self.probed_at.is_some_and(|at| at.elapsed() < interval) {
             return;
         }
@@ -316,11 +357,14 @@ impl AuditedDir {
         let files: Vec<PathBuf> = targets
             .canary_files
             .iter()
-            .chain(targets.protected_groups.iter().flat_map(|(_, files)| files))
+            .chain(targets.protected_groups.iter().chain(&targets.browser_groups).flat_map(|(_, files)| files))
             .filter(|file| file.starts_with(&dir))
             .cloned()
             .collect();
-        self.rule_ok = cover_files(&dir, &files);
+        self.rule_ok = match &self.only_files {
+            Some(files) => cover_single_files(files),
+            None => cover_files(&dir, &files),
+        };
         self.probe.clear();
         for file in &files {
             let read = File::open(file).and_then(|mut f| f.read(&mut [0u8; 1]));
@@ -340,7 +384,8 @@ pub struct KernelAuditWatcher {
     switch: AuditSwitch,
     audited: Vec<AuditedDir>,
     canary_files_lower: HashSet<String>,
-    protected_prefixes_lower: Vec<String>,
+    /// Guarded folders, and whether they belong to a browser.
+    protected_prefixes_lower: Vec<(String, bool)>,
     render_buf: Vec<u16>,
 }
 
@@ -395,10 +440,24 @@ impl KernelAuditWatcher {
         self.enabled
     }
 
-    /// `true` if every watched folder is proven to report reads through the audit log, so that polling is
-    /// only a backstop.
+    /// `true` if every watched folder outside browsers is proven to report reads through the audit
+    /// log, so that polling is only a backstop.
     pub fn covers_everything(&self) -> bool {
-        self.enabled && self.audited.iter().all(|a| a.rule_ok && a.is_confirmed())
+        self.covers(false)
+    }
+
+    /// The same for the files of browsers.
+    pub fn covers_browsers(&self) -> bool {
+        self.covers(true)
+    }
+
+    fn covers(&self, browsers: bool) -> bool {
+        self.enabled
+            && self
+                .audited
+                .iter()
+                .filter(|a| a.only_files.is_some() == browsers)
+                .all(|a| a.rule_ok && a.is_confirmed())
     }
 
     pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, targets: &WatchedTargets) {
@@ -409,7 +468,10 @@ impl KernelAuditWatcher {
             .protected_apps
             .iter()
             .filter(|r| r.enabled && r.directory.exists())
-            .map(|r| format!("{}\\", r.directory.to_string_lossy().trim_end_matches('\\').to_lowercase()))
+            .map(|r| {
+                let dir = r.directory.to_string_lossy().trim_end_matches('\\').to_lowercase();
+                (format!("{dir}\\"), r.is_browser())
+            })
             .collect();
 
         if !self.enabled {
@@ -427,7 +489,8 @@ impl KernelAuditWatcher {
             self.audited.drain(..).partition(|a| wanted.contains(&a.dir));
         self.audited = kept;
         if !gone.is_empty() {
-            let gone: Vec<PathBuf> = gone.into_iter().map(|a| a.dir).collect();
+            let gone: Vec<PathBuf> =
+                gone.into_iter().flat_map(|a| a.only_files.unwrap_or_else(|| vec![a.dir])).collect();
             self.switch.remove_rules(&gone);
         }
         let new: Vec<PathBuf> = wanted
@@ -435,8 +498,12 @@ impl KernelAuditWatcher {
             .filter(|dir| !self.audited.iter().any(|a| a.dir == *dir))
             .collect();
         if !new.is_empty() {
-            self.switch.add_rules(&new);
+            let is_browser =
+                |dir: &PathBuf| cfg.protected_apps.iter().any(|r| r.is_browser() && r.directory == *dir);
+            let whole: Vec<PathBuf> = new.iter().filter(|dir| !is_browser(dir)).cloned().collect();
+            self.switch.add_rules(&whole);
             self.audited.extend(new.into_iter().map(|dir| AuditedDir {
+                only_files: is_browser(&dir).then(Vec::new),
                 dir,
                 rule_ok: false,
                 probe: String::new(),
@@ -445,6 +512,21 @@ impl KernelAuditWatcher {
             }));
         }
         for audited in &mut self.audited {
+            if let Some(files) = &mut audited.only_files {
+                let dir = clean_win_path(&audited.dir);
+                let now = targets.browser_groups.iter().find(|(group, _)| *group == dir);
+                let now = now.map(|(_, files)| files.as_slice()).unwrap_or_default();
+                if files.as_slice() != now {
+                    let (added, gone): (Vec<PathBuf>, Vec<PathBuf>) = (
+                        now.iter().filter(|f| !files.contains(f)).cloned().collect(),
+                        files.iter().filter(|f| !now.contains(f)).cloned().collect(),
+                    );
+                    self.switch.add_rules(&added);
+                    self.switch.remove_rules(&gone);
+                    *files = now.to_vec();
+                    audited.probed_at = None;
+                }
+            }
             audited.probe_if_due(targets);
         }
     }
@@ -491,8 +573,10 @@ impl KernelAuditWatcher {
                 && self
                     .protected_prefixes_lower
                     .iter()
-                    .any(|prefix| obj_lower.starts_with(prefix))
-                && is_sensitive_protected_file(obj_path);
+                    .find(|(prefix, _)| obj_lower.starts_with(prefix))
+                    .is_some_and(|(_, browser)| {
+                        if *browser { is_browser_secret(obj_path) } else { is_sensitive_protected_file(obj_path) }
+                    });
 
             if is_canary_hit || is_protected_hit {
                 let proc_name = extract_event_data(&xml, "ProcessName");
@@ -702,7 +786,7 @@ mod tests {
             canary_root: clean_win_path(&decoys),
             canary_files: vec![clean_win_path(&file)],
             canary_dirs: vec![clean_win_path(&decoys)],
-            protected_groups: Vec::new(),
+            ..Default::default()
         };
         let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
         let mut r = IncidentResponder::new(None);
@@ -728,5 +812,124 @@ mod tests {
         assert!(confirmed);
         assert_eq!(hits, 1);
         assert!(!left.contains('('), "{left}");
+    }
+
+    fn browser_rule(dir: &Path) -> crate::config::ProtectedAppRule {
+        crate::config::ProtectedAppRule {
+            name: "Browser".into(),
+            category: "Браузеры".into(),
+            enabled: true,
+            is_custom: false,
+            directory: dir.to_path_buf(),
+            allowed_executables: vec![],
+        }
+    }
+
+    #[test]
+    #[ignore = "needs admin rights; briefly changes the audit settings and puts them back"]
+    fn only_the_secrets_of_a_browser_raise_an_alarm() {
+        let base = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("browser-read-{}", std::process::id()));
+        let data = base.join("User Data");
+        let profile = data.join("Profile 3");
+        std::fs::create_dir_all(profile.join("Network")).unwrap();
+        let (secret, history) = (profile.join(r"Network\Cookies"), profile.join("History"));
+        std::fs::write(&secret, "fake").unwrap();
+        std::fs::write(&history, "fake").unwrap();
+        assert!(enable_privilege());
+
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.response_mode = crate::config::ResponseMode::Alert;
+        cfg.log_file = base.join("test.log");
+        cfg.protected_apps = vec![browser_rule(&data)];
+        let mut targets = WatchedTargets {
+            browser_groups: crate::canary::collect_browser_groups(&cfg),
+            ..Default::default()
+        };
+        let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
+        let mut r = IncidentResponder::new(None);
+        // A second profile appears while Vigil is running.
+        let later = data.join("Profile 4").join("Login Data");
+        std::fs::create_dir_all(data.join(r"Profile 4\Network")).unwrap();
+        std::fs::write(&later, "fake").unwrap();
+        targets.browser_groups = crate::canary::collect_browser_groups(&cfg);
+        watcher.sync_watched_prefixes(&cfg, &targets);
+
+        let mut read_by_stranger = |file: &Path, wait: Duration| {
+            Command::new("powershell.exe")
+                .creation_flags(0x0800_0000)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("[void][IO.File]::ReadAllBytes('{}')", file.display()))
+                .status()
+                .unwrap();
+            let start = Instant::now();
+            let mut hits = 0;
+            while hits == 0 && start.elapsed() < wait {
+                hits += watcher.poll_security_events(&cfg, &mut r);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            hits
+        };
+        let of_history = read_by_stranger(&history, Duration::from_secs(3));
+        let of_secret = read_by_stranger(&secret, Duration::from_secs(8));
+        let of_later = read_by_stranger(&later, Duration::from_secs(8));
+        let confirmed = watcher.covers_browsers();
+        watcher.shut_down();
+        let left = crate::sacl::read(&secret).unwrap() + &crate::sacl::read(&later).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!((of_history, of_secret, of_later, confirmed), (0, 1, 1, true));
+        assert!(!left.contains('('), "{left}");
+    }
+
+    /// Watches the real browsers of this computer for a while without touching any program.
+    #[test]
+    #[ignore = "needs admin rights and VIGIL_CHECK_CONFIG; briefly sets audit rules on browser files"]
+    fn show_who_reads_browser_files() {
+        let path = PathBuf::from(std::env::var("VIGIL_CHECK_CONFIG").unwrap());
+        let base = path.parent().unwrap().to_path_buf();
+        let mut cfg = GuardConfig::load_or_create(&path).unwrap();
+        cfg.response_mode = crate::config::ResponseMode::Alert;
+        cfg.log_file = base.join("browsers.log");
+        cfg.protected_apps.retain(|r| r.is_browser());
+        for r in &cfg.protected_apps {
+            println!("{} on={} {} {:?}", r.name, r.enabled, r.directory.display(), r.allowed_executables);
+        }
+        let start = Instant::now();
+        let groups = crate::canary::collect_browser_groups(&cfg);
+        println!("files {:?} found in {:?}", groups.iter().map(|g| g.1.len()).collect::<Vec<_>>(), start.elapsed());
+        let targets = WatchedTargets { browser_groups: groups, ..Default::default() };
+        assert!(enable_privilege());
+        let mut watcher = KernelAuditWatcher::initialize(&cfg, &targets, &base);
+        let mut r = IncidentResponder::new(None);
+        let (start, mut hits) = (Instant::now(), 0);
+        let mut poll = BrowserPoll::default();
+        while start.elapsed() < Duration::from_secs(30) {
+            hits += poll.run_if_due(&cfg, &targets, &mut r, watcher.covers_browsers());
+            watcher.sync_watched_prefixes(&cfg, &targets);
+            hits += watcher.poll_security_events(&cfg, &mut r);
+            std::thread::sleep(Duration::from_millis(140));
+        }
+        println!("audit confirmed {}, incidents {hits}, polls {}", watcher.covers_browsers(), poll.runs);
+        // Without admin rights there is nothing but polling.
+        let (start, mut spent) = (Instant::now(), Duration::ZERO);
+        poll = BrowserPoll::default();
+        while start.elapsed() < Duration::from_secs(20) {
+            let at = Instant::now();
+            hits += poll.run_if_due(&cfg, &targets, &mut r, false);
+            spent += at.elapsed();
+            std::thread::sleep(Duration::from_millis(140));
+        }
+        println!("polling only: incidents {hits}, polls {}, {spent:?} of 20 s", poll.runs);
+        watcher.shut_down();
+        let left = targets
+            .browser_groups
+            .iter()
+            .flat_map(|(_, files)| files)
+            .filter(|f| crate::sacl::read(f).is_ok_and(|s| s.contains(";WD)")))
+            .count();
+        println!("rules left behind {left}");
+        println!("{}", std::fs::read_to_string(&cfg.log_file).unwrap_or_default());
+        assert_eq!((left, hits), (0, 0));
     }
 }

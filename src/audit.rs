@@ -23,6 +23,7 @@ const POLICY_AUDIT_EVENT_SUCCESS: u32 = 1;
 struct Undo {
     /// Auditing of file access was off before Vigil switched it on.
     policy_was_off: bool,
+    /// Folders, and single files of browsers.
     dirs: Vec<PathBuf>,
 }
 
@@ -118,6 +119,12 @@ fn set_policy(on: bool) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// Makes sure that each of these files still has its own rule; a file that the program replaced has
+/// lost it.
+pub fn cover_single_files(files: &[PathBuf]) -> bool {
+    files.iter().fold(true, |all, file| all & (sacl::add_rule(file).is_ok() || !file.exists()))
+}
+
 /// Makes sure that reads of these files in `dir` are logged, including files and subfolders that do
 /// not take over the rule by themselves.
 pub fn cover_files(dir: &Path, files: &[PathBuf]) -> bool {
@@ -168,6 +175,18 @@ mod tests {
             assert!(!sacl::read(path).unwrap().contains('('), "{path:?}");
         }
         assert!(!dir.join("audit-restore.toml").exists());
+
+        // A rule for one file only.
+        let mut audit = AuditSwitch::open(&dir);
+        assert_eq!(audit.add_rules(&[file.clone()]), [true]);
+        assert!(sacl::read(&file).unwrap().contains("(AU;SA;CC;;;WD)"));
+        assert!(!sacl::read(&guarded).unwrap().contains('('));
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, "b").unwrap();
+        assert!(cover_single_files(&[file.clone()]));
+        assert!(sacl::read(&file).unwrap().contains("(AU;SA;CC;;;WD)"));
+        AuditSwitch::open(&dir).restore();
+        assert!(!sacl::read(&file).unwrap().contains('('));
 
         // A rule that was there before Vigil stays.
         assert_eq!(sacl::add_rule(&guarded).unwrap(), Added::New);

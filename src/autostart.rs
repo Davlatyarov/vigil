@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
-const VALUE_NAME: &str = "Vigil\0";
+const VALUE_NAME: &str = if cfg!(test) { "VigilTest\0" } else { "Vigil\0" };
 /// Names of this program in earlier versions.
 const LEGACY_VALUE_NAMES: [&str; 2] = ["CanaryGuard\0", "FalconGuard\0"];
 
@@ -123,7 +123,7 @@ pub fn set_autostart(enable: bool, mode: ResponseMode) -> Result<()> {
 // ADMIN AUTOSTART (Task Scheduler, highest privileges, no UAC prompt at logon)
 // ============================================================================
 
-const TASK_NAME: &str = "Vigil";
+const TASK_NAME: &str = if cfg!(test) { "VigilTest" } else { "Vigil" };
 /// Exists while the task is registered. The task itself may be unreadable without admin rights,
 /// while this file can be read by everyone and written only by administrators.
 const MARKER_FILE: &str = "admin-autostart.txt";
@@ -134,9 +134,9 @@ pub fn is_admin_autostart_enabled() -> bool {
 
 /// The elevated copy lives where only administrators can write. A task pointing at a
 /// user-writable .exe would hand admin rights to any malware that replaces the file.
-fn install_dir() -> PathBuf {
+pub fn install_dir() -> PathBuf {
     let base = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
-    PathBuf::from(base).join("Vigil")
+    PathBuf::from(base).join(TASK_NAME)
 }
 
 /// First half of the installation; must run elevated. The running instance is not touched yet,
@@ -146,10 +146,8 @@ pub fn prepare_admin_autostart(
     base_dir: &Path,
     for_user: Option<&str>,
 ) -> Result<()> {
+    crate::setup::check_user(for_user)?;
     let sid = current_user_sid().context("Не удалось определить пользователя")?;
-    if for_user.is_some_and(|requested| requested != sid) {
-        bail!("Введены данные другой учётной записи. Нужна учётная запись администратора, под которой вы вошли в Windows.");
-    }
 
     let dir = install_dir();
     fs::create_dir_all(&dir).with_context(|| format!("Нет доступа к {}", dir.display()))?;
@@ -167,7 +165,7 @@ pub fn prepare_admin_autostart(
         installed.incidents_file = PathBuf::from("incidents.toml");
         installed.save(&config_path)?;
         let journal = cfg.resolved_incidents_file(base_dir);
-        if journal.exists() {
+        if journal.exists() && !is_same_file(&journal, &dir.join("incidents.toml")) {
             let _ = fs::copy(journal, dir.join("incidents.toml"));
         }
     }
@@ -212,9 +210,13 @@ pub fn finish_admin_autostart() -> Result<()> {
 }
 
 pub fn remove_admin_autostart() -> Result<()> {
-    run_schtasks(&["/delete", "/tn", TASK_NAME, "/f"])?;
+    delete_task()?;
     let _ = fs::remove_file(install_dir().join(MARKER_FILE));
     Ok(())
+}
+
+pub fn delete_task() -> Result<()> {
+    run_schtasks(&["/delete", "/tn", TASK_NAME, "/f"])
 }
 
 /// Works without elevation: the task belongs to this user and already carries the rights.

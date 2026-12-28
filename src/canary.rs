@@ -12,6 +12,7 @@ pub struct WatchedTargets {
     pub canary_files: Vec<PathBuf>,
     pub canary_dirs: Vec<PathBuf>,
     pub protected_groups: Vec<(PathBuf, Vec<PathBuf>)>,
+    pub browser_groups: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl WatchedTargets {
@@ -37,6 +38,7 @@ pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<
         canary_files: deployed.files,
         canary_dirs: deployed.dirs,
         protected_groups: collect_protected_groups(cfg),
+        browser_groups: collect_browser_groups(cfg),
     })
 }
 
@@ -51,7 +53,8 @@ type FoundFile = (usize, SystemTime, PathBuf);
 /// keep replacing theirs, so this list has to be refreshed regularly.
 pub fn collect_protected_groups(cfg: &GuardConfig) -> Vec<(PathBuf, Vec<PathBuf>)> {
     let mut groups = Vec::new();
-    for rule in cfg.protected_apps.iter().filter(|r| r.enabled && r.directory.exists()) {
+    let apps = cfg.protected_apps.iter().filter(|r| !r.is_browser());
+    for rule in apps.filter(|r| r.enabled && r.directory.exists()) {
         let dir = clean_win_path(&rule.directory);
         let mut found = Vec::new();
         collect_shallow_files(&dir, &mut found, 2);
@@ -66,6 +69,66 @@ pub fn collect_protected_groups(cfg: &GuardConfig) -> Vec<(PathBuf, Vec<PathBuf>
         }
     }
     groups
+}
+
+pub fn collect_browser_groups(cfg: &GuardConfig) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    cfg.protected_apps
+        .iter()
+        .filter(|r| r.is_browser() && r.enabled && r.directory.exists())
+        .map(|r| {
+            let dir = clean_win_path(&r.directory);
+            let files = collect_browser_secrets(&dir);
+            (dir, files)
+        })
+        .filter(|(_, files)| !files.is_empty())
+        .collect()
+}
+
+/// Files of Chromium browsers with passwords, cookies, cards and login tokens. "Local State" and
+/// "Preferences" are left out: harmless programs read them to list the profiles.
+const BROWSER_SECRETS: [&str; 14] = [
+    "Login Data",
+    "Login Data For Account",
+    "Cookies",
+    "Extension Cookies",
+    "Web Data",
+    "Account Web Data",
+    "Ya Passman Data",
+    "Ya Passman Data For Account",
+    "Ya Credit Cards",
+    "Ya Credit Cards For Account",
+    "Ya Autofill Data",
+    "Ya Autofill Data For Account",
+    "Device Bound Sessions",
+    "trusted_vault.pb",
+];
+
+pub fn is_browser_secret(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| BROWSER_SECRETS.iter().any(|secret| name.eq_ignore_ascii_case(secret)))
+}
+
+/// Every profile is a folder in `dir`; with Opera, `dir` can be a profile itself.
+fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
+    let subdirs = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path());
+    let mut files = Vec::new();
+    for profile in std::iter::once(dir.to_path_buf()).chain(subdirs) {
+        let network = profile.join("Network");
+        if !network.exists() && !profile.join("Preferences").exists() {
+            continue;
+        }
+        for place in [&profile, &network] {
+            let entries = fs::read_dir(place).into_iter().flatten().flatten();
+            files.extend(entries.map(|e| e.path()).filter(|p| is_browser_secret(p) && p.is_file()));
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Returns `true` if `path` is a sensitive session/credential file (NOT a directory, cache, emoji, temp, or lock file).
@@ -154,6 +217,43 @@ pub fn clean_win_path(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::config::ProtectedAppRule;
+
+    #[test]
+    fn secrets_of_all_browser_profiles_are_found() {
+        let dir = std::env::temp_dir().join(format!("vigil-browser-{}", std::process::id()));
+        let data = dir.join("User Data");
+        for file in [
+            r"Local State",
+            r"Default\Preferences",
+            r"Default\Login Data",
+            r"Default\History",
+            r"Default\Network\Cookies",
+            r"Default\Network\TransportSecurity",
+            r"Profile 7\Preferences",
+            r"Profile 7\Ya Passman Data",
+            r"ShaderCache\Cookies",
+        ] {
+            let path = data.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "a").unwrap();
+        }
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.protected_apps.push(ProtectedAppRule {
+            name: "Browser".into(),
+            category: "Браузеры".into(),
+            enabled: true,
+            is_custom: false,
+            directory: data.clone(),
+            allowed_executables: vec![],
+        });
+        assert!(collect_protected_groups(&cfg).is_empty());
+        let groups = collect_browser_groups(&cfg);
+        let clean = clean_win_path(&data);
+        let found: Vec<_> =
+            groups[0].1.iter().map(|f| f.strip_prefix(&clean).unwrap().to_str().unwrap()).collect();
+        assert_eq!(found, [r"Default\Login Data", r"Default\Network\Cookies", r"Profile 7\Ya Passman Data"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn new_files_are_picked_up_and_the_important_ones_are_kept() {
