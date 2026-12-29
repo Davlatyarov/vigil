@@ -22,4 +22,10 @@ if ($Thumbprint) {
 
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 [IO.File]::WriteAllText("$dir\SHA256.txt", "$hash  Vigil-Setup.exe`r`n")
+Copy-Item "$PSScriptRoot\LICENSE.txt", "$PSScriptRoot\LICENSE.en.txt", "$PSScriptRoot\assets\Как проверить Vigil.txt" $dir -Force
+if ([Security.Cryptography.CngKey]::Exists("Vigil updates")) {
+    & "$PSScriptRoot\sign-update.ps1" -Setup $setup -Version $version -Out "$dir\update.txt"
+} else {
+    Write-Host "[!] Нет ключа обновлений: установленные копии эту версию не примут" -ForegroundColor Yellow
+}
 Write-Host "[+] Готово: $setup" -ForegroundColor Green

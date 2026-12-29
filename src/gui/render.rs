@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::canvas::{mix, Fade, FontBank, OffscreenCanvas, Strip, TextAlign};
+use crate::lang::Lang;
 use crate::setup::{is_installed_copy, VERSION};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
@@ -1245,6 +1246,27 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         UiAction::ToggleNotifications,
     );
 
+    y = ui.heading(area, y + ui.s(12), "Язык");
+    let (now, other, lang) = match cfg.language {
+        Lang::Ru => ("Русский", "English", Lang::En),
+        Lang::En => ("English", "Русский", Lang::Ru),
+    };
+    y = ui.button_row(area, y, "Язык окна и сообщений", now, other, UiAction::SetLanguage(lang));
+
+    if installed {
+        y = ui.heading(area, y + ui.s(12), "Обновления");
+        y = ui.switch_row(
+            area,
+            y,
+            "Обновлять автоматически",
+            "Раз в день искать новую версию на GitHub и ставить её. Подделку Vigil не примет",
+            cfg.auto_update,
+            UiAction::ToggleAutoUpdate,
+        );
+        let note = ctx.update_note.lock().unwrap().clone();
+        y = ui.button_row(area, y, "Обновить сейчас", &note, "Проверить", UiAction::UpdateNow);
+    }
+
     y = ui.heading(area, y + ui.s(12), "Для опытных");
     for (title, desc, on, act) in [
         (
@@ -1262,8 +1284,16 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
     ] {
         y = ui.switch_row(area, y, title, desc, on, act);
     }
+    y = ui.heading(area, y + ui.s(12), &format!("Vigil {VERSION}"));
+    y = ui.button_row(
+        area,
+        y,
+        "Лицензия и данные",
+        "Условия использования и что Vigil знает о вас",
+        "Показать",
+        UiAction::ShowTerms,
+    );
     if installed {
-        y = ui.heading(area, y + ui.s(12), &format!("Vigil {VERSION}"));
         y = ui.button_row(
             area,
             y,
@@ -1357,6 +1387,10 @@ mod tests {
     fn preview_context() -> (PathBuf, Arc<AppContext>) {
         let dir = PathBuf::from(std::env::var("VIGIL_PREVIEW_DIR").unwrap());
         let mut cfg = GuardConfig::bare_for_tests();
+        if std::env::var("VIGIL_PREVIEW_ENGLISH").is_ok() {
+            cfg.language = Lang::En;
+            cfg.language.use_it();
+        }
         for (name, folder, exes) in [
             ("Telegram Desktop", r"C:\Windows", vec!["telegram.exe", "updater.exe", "ayugram.exe"]),
             ("Discord", r"C:\Windows\System32", vec!["discord.exe"]),
@@ -1451,6 +1485,7 @@ mod tests {
                 ("traps-end", View::Traps, 10_000),
                 ("journal", View::Journal, 0),
                 ("general", View::General, 0),
+                ("general-end", View::General, 10_000),
                 ("trusted", View::Trusted, 0),
                 ("checks", View::Checks, 0),
             ] {

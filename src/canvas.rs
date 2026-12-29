@@ -1,3 +1,4 @@
+use crate::lang::t;
 use crate::state::wide_null;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -558,7 +559,7 @@ impl OffscreenCanvas {
     }
 
     pub fn text_width(&mut self, text: &str, font: HFONT) -> i32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let wide: Vec<u16> = t(text).encode_utf16().collect();
         let mut size = SIZE { cx: 0, cy: 0 };
         unsafe {
             SelectObject(self.mem_dc, font as HGDIOBJ);
@@ -585,6 +586,7 @@ impl OffscreenCanvas {
             SelectObject(self.mem_dc, font as HGDIOBJ);
             SetTextColor(self.mem_dc, hex_colorref(rgb));
 
+            let text = t(text);
             let wide: Vec<u16> = text.encode_utf16().collect();
             let mut rc = r.to_win_rect();
             let h_flag = match align {

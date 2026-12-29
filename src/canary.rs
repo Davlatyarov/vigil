@@ -102,7 +102,7 @@ pub fn collect_browser_groups(cfg: &GuardConfig) -> Vec<(PathBuf, Vec<PathBuf>)>
 
 /// Files of browsers with passwords, cookies, cards and login tokens. "Local State" and
 /// "Preferences" are left out: harmless programs read them to list the profiles.
-const BROWSER_SECRETS: [&str; 20] = [
+const BROWSER_SECRETS: [&str; 23] = [
     "Login Data",
     "Login Data For Account",
     "Cookies",
@@ -124,6 +124,10 @@ const BROWSER_SECRETS: [&str; 20] = [
     "key3.db",
     "cookies.sqlite",
     "formhistory.sqlite",
+    // Addresses, cards and passports, now and in earlier versions.
+    "autofill.db",
+    "autofill-profiles.json",
+    "storage-sync-v2.sqlite",
 ];
 
 pub fn is_browser_secret(path: &Path) -> bool {
@@ -136,13 +140,27 @@ pub fn is_browser_secret(path: &Path) -> bool {
 const EXTENSION_DATA: &str = "Local Extension Settings";
 const EXTENSION_DATABASES: &str = "IndexedDB";
 const EXTENSION_DATABASE_PREFIX: &str = "chrome-extension_";
+/// The same for Firefox, now and in earlier versions.
+const FIREFOX_DATABASES: &str = r"storage\default";
+const FIREFOX_DATABASE_PREFIX: &str = "moz-extension+++";
+const FIREFOX_EXTENSION_DATA: &str = "browser-extension-data";
+/// The wallet built into Brave.
+const BRAVE_WALLET: &str = "BraveWallet";
 
 /// Whether `path` is a file in one of the folders above, other than a mere log or lock.
 pub fn is_extension_data(path: &Path) -> bool {
     let low = path.to_string_lossy().to_lowercase();
-    let inside = low.contains(r"\local extension settings\") || low.contains(r"\indexeddb\chrome-extension_");
+    let inside = [
+        r"\local extension settings\",
+        r"\indexeddb\chrome-extension_",
+        r"\storage\default\moz-extension+++",
+        r"\browser-extension-data\",
+        r"\bravewallet\",
+    ]
+    .iter()
+    .any(|part| low.contains(part));
     let name = low.rsplit('\\').next().unwrap_or("");
-    inside && !matches!(name, "lock" | "log" | "log.old") && !path.is_dir()
+    inside && !matches!(name, "lock" | "log" | "log.old" | ".metadata-v2") && !path.is_dir()
 }
 
 /// Files with secrets, and whole folders of extensions. Every profile is a folder in `dir`; with
@@ -168,17 +186,18 @@ fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
             let entries = fs::read_dir(place).into_iter().flatten().flatten();
             files.extend(entries.map(|e| e.path()).filter(|p| is_browser_secret(p) && p.is_file()));
         }
-        let data = profile.join(EXTENSION_DATA);
-        if data.is_dir() {
-            files.push(data);
+        files.extend([EXTENSION_DATA, FIREFOX_EXTENSION_DATA, BRAVE_WALLET].map(|name| profile.join(name)).into_iter().filter(|p| p.is_dir()));
+        for (place, prefix) in
+            [(EXTENSION_DATABASES, EXTENSION_DATABASE_PREFIX), (FIREFOX_DATABASES, FIREFOX_DATABASE_PREFIX)]
+        {
+            let databases = fs::read_dir(profile.join(place)).into_iter().flatten().flatten();
+            files.extend(
+                databases
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir()),
+            );
         }
-        let databases = fs::read_dir(profile.join(EXTENSION_DATABASES)).into_iter().flatten().flatten();
-        files.extend(
-            databases
-                .filter(|e| e.file_name().to_string_lossy().starts_with(EXTENSION_DATABASE_PREFIX))
-                .map(|e| e.path())
-                .filter(|p| p.is_dir()),
-        );
     }
     files.sort();
     files
@@ -288,6 +307,9 @@ mod tests {
             r"2x.default\key4.db",
             r"ab.default\key4.db",
             r"ab.default\prefs.js",
+            r"ab.default\storage\default\moz-extension+++1-2^userContextId=4294967295\idb\1.sqlite",
+            r"ab.default\storage\default\https+++example.com\idb\1.sqlite",
+            r"ab.default\browser-extension-data\a@b\storage.js",
             r"Default\Local Extension Settings\abc\000003.log",
             r"Default\IndexedDB\chrome-extension_abc_0.indexeddb.leveldb\000003.log",
             r"Default\IndexedDB\https_example.com_0.indexeddb.leveldb\000003.log",
@@ -318,13 +340,20 @@ mod tests {
                 r"Default\Login Data",
                 r"Default\Network\Cookies",
                 r"Profile 7\Ya Passman Data",
-                r"ab.default\key4.db"
+                r"ab.default\browser-extension-data",
+                r"ab.default\key4.db",
+                r"ab.default\storage\default\moz-extension+++1-2^userContextId=4294967295"
             ]
         );
         let wallet = data.join(r"Default\Local Extension Settings\abc");
         assert!(is_extension_data(&wallet.join("000003.log")));
         assert!(!is_extension_data(&wallet.join("LOG")));
+        let firefox = data.join(r"ab.default\storage\default");
+        assert!(is_extension_data(&firefox.join(r"moz-extension+++1-2^userContextId=4294967295\idb\1.sqlite")));
+        assert!(!is_extension_data(&firefox.join(r"https+++example.com\idb\1.sqlite")));
         assert!(!is_extension_data(&wallet));
+        assert!(is_extension_data(&data.join(r"Default\BraveWallet\Brave Wallet Storage\000003.log")));
+        assert!(is_browser_secret(&data.join(r"ab.default\autofill.db")));
         assert!(!is_extension_data(&data.join(r"Default\IndexedDB\https_example.com_0.indexeddb.leveldb\000003.log")));
         fs::remove_dir_all(&dir).unwrap();
     }

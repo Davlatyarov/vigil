@@ -1,3 +1,4 @@
+use crate::lang::Lang;
 use crate::autostart::{is_admin_autostart_enabled, is_autostart_enabled, set_autostart};
 use crate::decoys::Answer;
 use crate::canvas::{trim_process_working_set, Pose, RectI, RendererCache};
@@ -5,7 +6,7 @@ use crate::config::ResponseMode;
 use crate::incidents::{IncidentRecord, IncidentStatus};
 use crate::responder::{control_process, ProcessAction};
 use crate::state::{
-    load_brand_icon, open_folder_in_explorer, reveal_in_explorer, wide_null, AppContext,
+    load_brand_icon, open_folder_in_explorer, reveal_in_explorer, wide_null, wide_text, AppContext,
 };
 use crate::tray::remove_system_tray;
 use anyhow::{bail, Result};
@@ -97,6 +98,10 @@ enum UiAction {
 
     SwitchView(View),
     ToggleProtection,
+    SetLanguage(Lang),
+    ToggleAutoUpdate,
+    UpdateNow,
+    ShowTerms,
     SimulateAttack,
     SetMode(ResponseMode),
     ElevateAdmin,
@@ -1082,21 +1087,21 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
         return;
     }
 
-    let hdr = wide_null(&format!("{}, PID {}", rec.process_name, rec.pid));
+    let hdr = wide_text(&format!("{}, PID {}", rec.process_name, rec.pid));
     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_wl = wide_null(&format!(
+    let m_wl = wide_text(&format!(
         "Доверять «{}»",
         rec.process_name
     ));
-    let m_wl_run = wide_null(&format!(
+    let m_wl_run = wide_text(&format!(
         "Доверять «{}» и запустить заново",
         rec.process_name
     ));
-    let m_exp = wide_null("Показать в папке");
-    let m_kill = wide_null("Завершить");
-    let m_del = wide_null("Удалить запись");
+    let m_exp = wide_text("Показать в папке");
+    let m_kill = wide_text("Завершить");
+    let m_del = wide_text("Удалить запись");
 
     AppendMenuW(hmenu, MF_STRING, 1, m_wl.as_ptr());
     AppendMenuW(hmenu, MF_STRING, 2, m_wl_run.as_ptr());
@@ -1183,6 +1188,20 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
             ctx.update_config(|c| c.protection_enabled = true);
             ctx.trigger_simulated_attack();
             set_flash_message("Проверка запущена, результат появится в журнале");
+        }
+        UiAction::SetLanguage(lang) => {
+            lang.use_it();
+            ctx.update_config(|c| c.language = lang);
+        }
+        UiAction::ToggleAutoUpdate => {
+            ctx.update_config(|c| c.auto_update = !c.auto_update);
+        }
+        UiAction::UpdateNow => {
+            ctx.update_asked.store(true, Ordering::Relaxed);
+        }
+        // Not in this thread: the window has to go on drawing.
+        UiAction::ShowTerms => {
+            std::thread::spawn(crate::setup::show_terms);
         }
         UiAction::SetMode(m) => {
             ctx.update_config(|c| c.response_mode = m);
@@ -1502,7 +1521,7 @@ fn run_add_custom_protected_app_wizard(owner: HWND, ctx: &Arc<AppContext>) {
             suggested_dir.display()
         );
         let ans = unsafe {
-            let q_wide = wide_null(&question);
+            let q_wide = wide_text(&question);
             let t_wide = wide_null("Vigil");
             MessageBoxW(
                 owner,
@@ -1552,10 +1571,8 @@ fn run_add_custom_protected_app_wizard(owner: HWND, ctx: &Arc<AppContext>) {
 
 fn prompt_open_exe_dialog(owner: HWND, title_text: &str) -> Option<String> {
     unsafe {
-        let filter: Vec<u16> = "Программы (*.exe)\0*.exe\0Все файлы (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title = wide_null(title_text);
+        let filter = wide_text("Программы (*.exe)\0*.exe\0Все файлы (*.*)\0*.*\0\0");
+        let title = wide_text(title_text);
         let mut file_buf = vec![0u16; 1024];
 
         let mut ofn: OPENFILENAMEW = zeroed();
@@ -1582,7 +1599,7 @@ fn prompt_open_exe_dialog(owner: HWND, title_text: &str) -> Option<String> {
 
 fn prompt_browse_folder_dialog(owner: HWND, title_text: &str) -> Option<PathBuf> {
     unsafe {
-        let title = wide_null(title_text);
+        let title = wide_text(title_text);
         let mut display_buf = [0u16; MAX_PATH as usize];
 
         let mut bi: BROWSEINFOW = zeroed();
@@ -1624,7 +1641,7 @@ fn ask_about_claimed_file(owner: HWND, path: &Path) -> Option<Answer> {
          • «Нет»: оставить имя. Новая ловушка появится рядом, если для неё есть другое имя\n\
          • «Отмена»: ничего не менять, файл останется ловушкой"
     );
-    let (question, title) = (wide_null(&question), wide_null("Vigil"));
+    let (question, title) = (wide_text(&question), wide_null("Vigil"));
     match unsafe { MessageBoxW(owner, question.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
         IDYES => Some(Answer::MineRename),
         IDNO => Some(Answer::MineKeep),
@@ -1645,6 +1662,7 @@ fn content_signature() -> u64 {
             targets.changed_decoys.hash(&mut h);
         }
         ctx.clipper.status_note().hash(&mut h);
+        ctx.update_note.lock().unwrap().hash(&mut h);
         ctx.clipper.is_probe_running().hash(&mut h);
     }
     h.finish()

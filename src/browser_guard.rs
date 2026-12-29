@@ -1,6 +1,7 @@
 //! Notices thieves that let the browser itself hand over its data. Its files are then read by the
 //! browser, which is allowed to, so what counts is who starts it, how, and who opens its memory.
-//! Only warns: other programs may have honest reasons.
+//! An unknown program that starts it in secret or takes control of it is stopped. In all other cases
+//! Vigil only warns: programs may have honest reasons.
 
 use crate::canary::clean_win_path;
 use crate::config::{is_admin_only, GuardConfig};
@@ -78,10 +79,18 @@ impl BrowserGuard {
             ProcessEvent::Started { by, pid } => (by, pid),
             ProcessEvent::Opened { by, target, .. } => (by, target),
         };
-        let Some(browser) = self.browsers.get(&pid).filter(|_| cfg.protection_enabled).cloned() else {
-            return;
-        };
-        let Some(profiles) = cfg.data_of_browser(&browser).map(Path::to_path_buf) else {
+        let guarded = self
+            .browsers
+            .get(&pid)
+            .filter(|_| cfg.protection_enabled)
+            .and_then(|browser| Some((browser.clone(), cfg.data_of_browser(browser)?.to_path_buf())));
+        let Some((browser, profiles)) = guarded else {
+            // An antivirus opens a browser thousands of times: look at it once.
+            if matches!(event, ProcessEvent::Opened { .. })
+                && query_process_identity(by).is_none_or(|(path, _)| is_admin_only(&path.to_lowercase()))
+            {
+                self.cleared.insert(by);
+            }
             return;
         };
         let actor = query_process_identity(by).map(|(path, _)| path.to_lowercase());
@@ -91,12 +100,12 @@ impl BrowserGuard {
             return;
         }
         let known = actor.as_ref().is_none_or(|a| is_known(a));
-        let (detector, what) = match event {
+        let (detector, (what, grave)) = match event {
             ProcessEvent::Opened { .. } if known => {
                 self.cleared.insert(by);
                 return;
             }
-            ProcessEvent::Opened { .. } => ("BrowserMemory", "Неизвестная программа открыла память браузера"),
+            ProcessEvent::Opened { .. } => ("BrowserMemory", ("Неизвестная программа открыла память браузера", false)),
             ProcessEvent::Started { .. } => {
                 let Some(what) = start_of(pid).and_then(|start| start.suspicion(known, &profiles)) else {
                     return;
@@ -104,7 +113,11 @@ impl BrowserGuard {
                 ("BrowserStart", what)
             }
         };
-        responder.warn(cfg, by, detector, Path::new(&browser), what);
+        if grave && !known {
+            responder.stop(cfg, by, detector, Path::new(&browser), what);
+        } else {
+            responder.warn(cfg, by, detector, Path::new(&browser), what);
+        }
     }
 }
 
@@ -124,10 +137,19 @@ struct Start {
 }
 
 impl Start {
-    fn suspicion(&self, starter_is_known: bool, profiles: &Path) -> Option<&'static str> {
+    /// What is wrong with it, and whether there is hardly an honest reason for it.
+    fn suspicion(&self, starter_is_known: bool, profiles: &Path) -> Option<(&'static str, bool)> {
+        // Firefox writes its options with one dash, and what they are set to as the next word.
+        let name_of = |arg: &'_ str| arg.trim_start_matches('-').split('=').next().unwrap_or("").to_lowercase();
         let value = |name: &str| self.args.iter().find_map(|arg| arg.strip_prefix(name)?.strip_prefix('='));
+        let takes_next = |arg: &str| arg.starts_with('-') && matches!(name_of(arg).as_str(), "profile" | "p");
+        let firefox_profile = self
+            .args
+            .windows(2)
+            .find(|two| two[0].starts_with('-') && name_of(&two[0]) == "profile")
+            .map(|two| two[1].as_str());
         // With a folder of its own it does not get at the user's data. The folder may be a link.
-        let elsewhere = value("--user-data-dir").is_some_and(|dir| {
+        let elsewhere = value("--user-data-dir").or(firefox_profile).is_some_and(|dir| {
             let real = |dir: &Path| {
                 let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
                 PathBuf::from(clean_win_path(&dir).to_string_lossy().to_lowercase())
@@ -138,9 +160,9 @@ impl Start {
         if elsewhere || value("--type").is_some() {
             return None;
         }
-        let has = |name: &str| self.args.iter().any(|arg| arg.split('=').next() == Some(name));
-        if has("--remote-debugging-port") || has("--remote-debugging-pipe") {
-            return Some("Браузер запущен так, что им можно управлять извне");
+        let has = |name: &str| self.args.iter().any(|arg| arg.starts_with('-') && name_of(arg) == name);
+        if ["remote-debugging-port", "remote-debugging-pipe", "marionette"].into_iter().any(has) {
+            return Some(("Браузер запущен так, что им можно управлять извне", true));
         }
         if starter_is_known {
             return None;
@@ -148,12 +170,16 @@ impl Start {
         let off_screen = value("--window-position").is_some_and(|at| {
             at.split(',').filter_map(|n| n.trim().parse::<i32>().ok()).any(|n| n <= -1000)
         });
-        if self.hidden || has("--headless") || off_screen {
-            return Some("Неизвестная программа тайно запустила браузер");
+        if self.hidden || has("headless") || off_screen {
+            return Some(("Неизвестная программа тайно запустила браузер", true));
         }
         // Programs do open web pages.
-        let opens_page = self.args.iter().any(|arg| !arg.starts_with("--"));
-        (!opens_page).then_some("Неизвестная программа запустила браузер")
+        let opens_page = self
+            .args
+            .iter()
+            .enumerate()
+            .any(|(i, arg)| !arg.starts_with('-') && !(i > 0 && takes_next(&self.args[i - 1])));
+        (!opens_page).then_some(("Неизвестная программа запустила браузер", false))
     }
 }
 
@@ -225,6 +251,16 @@ fn split(command_line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_programs_are_looked_at_once() {
+        let mut guard = BrowserGuard::default();
+        guard.browsers.insert(1, r"c:\x\brave.exe".into());
+        let event = ProcessEvent::Opened { by: 4, target: 1, access: PROCESS_VM_READ };
+        assert!(guard.concerns(event));
+        guard.look_at(&GuardConfig::bare_for_tests(), event, &IncidentResponder::new(None));
+        assert!(!guard.concerns(event));
+    }
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -242,6 +278,9 @@ mod tests {
         assert!(judge("https://example.com", true, false));
         assert!(judge("--headless=new --profile-directory=Default https://example.com", false, false));
         assert!(judge("", false, false));
+        assert!(judge("-headless https://example.com", false, false));
+        assert!(judge("--marionette -P default", false, true));
+        assert!(judge("-P default", false, false));
         // Others.
         assert!(!judge("https://example.com", false, false));
         assert!(!judge("--single-argument https://example.com", false, false));
@@ -249,6 +288,11 @@ mod tests {
         assert!(!judge("--no-startup-window", true, true));
         assert!(!judge(r"--remote-debugging-port=9222 --user-data-dir=C:\temp\robot", true, false));
         assert!(!judge("--type=renderer", true, false));
+        assert!(!judge("-osint -url https://example.com", false, false));
+        assert!(!judge(r"-profile C:\temp\robot -headless --marionette", true, false));
+        // What gets a program stopped, and what only a warning.
+        let grave = |line: &str, hidden| Start { args: split(&format!("chrome.exe {line}")), hidden }.suspicion(false, profiles).unwrap().1;
+        assert!(grave("https://example.com", true) && grave("--remote-debugging-port=1", false) && !grave("", false));
     }
 
     #[test]
@@ -300,7 +344,7 @@ mod tests {
         let counts = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
         let seen = std::sync::Arc::clone(&counts);
         let trace = FileTrace::start(
-            "VigilBrowserTest",
+            &format!("VigilBrowserTest{}", std::process::id()),
             WatchList::default(),
             Box::new(|_, _, _| {}),
             Box::new(move |event| {
@@ -318,7 +362,7 @@ mod tests {
         )
         .expect("session");
         std::fs::write(profiles.with_extension("ready"), "").unwrap();
-        std::thread::sleep(std::time::Duration::from_secs(35));
+        std::thread::sleep(std::time::Duration::from_secs(45));
         let mut times: [windows_sys::Win32::Foundation::FILETIME; 4] = unsafe { zeroed() };
         let [created, exited, kernel, user] = &mut times;
         unsafe {

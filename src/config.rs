@@ -1,4 +1,5 @@
 use crate::decoys::{default_main_dir, former_main_dir, MAIN_DIR, OLD_MAIN_DIR};
+use crate::lang::Lang;
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use crate::signature::{self, Signature};
 use anyhow::{Context, Result};
@@ -115,6 +116,15 @@ pub struct GuardConfig {
     /// them; pressing the search button brings them back.
     #[serde(default)]
     pub removed_by_user: Vec<String>,
+    /// Settings from before 2.11 have none: everything was Russian then.
+    #[serde(default = "russian")]
+    pub language: Lang,
+    /// Look for new versions once a day and install them.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// Where to look instead of the usual place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_url: Option<String>,
     /// The page that explains Vigil after the installation.
     #[serde(default = "default_true")]
     pub welcome_shown: bool,
@@ -126,6 +136,10 @@ pub struct GuardConfig {
     /// administrators can write to; an empty list means the program has no signature.
     #[serde(default)]
     pub publishers: BTreeMap<String, Vec<String>>,
+}
+
+fn russian() -> Lang {
+    Lang::Ru
 }
 
 fn default_true() -> bool {
@@ -166,6 +180,9 @@ impl Default for GuardConfig {
             ],
             user_exclusions: Vec::new(),
             removed_by_user: Vec::new(),
+            language: Lang::of_windows(),
+            auto_update: true,
+            update_url: None,
             welcome_shown: true,
             load_warning: None,
             protected_apps: Vec::new(),
@@ -547,15 +564,22 @@ impl GuardConfig {
             ),
         ];
 
-        let firefox = (
-            "Mozilla Firefox — Пароли и Куки",
-            appdata_p.join(r"Mozilla\Firefox\Profiles"),
-            vec![
+        // From the site, and from the Microsoft Store.
+        let firefox = [
+            ("Mozilla Firefox — Пароли и Куки", appdata_p.join(r"Mozilla\Firefox\Profiles")),
+            (
+                "Mozilla Firefox (Microsoft Store) — Пароли и Куки",
+                local_p.join(r"Packages\Mozilla.Firefox_n80bbvh6b1yt2\LocalCache\Roaming\Mozilla\Firefox\Profiles"),
+            ),
+        ]
+        .map(|(title, profiles)| {
+            let allowed = vec![
                 "c:\\program files\\mozilla firefox\\".to_string(),
                 "c:\\program files (x86)\\mozilla firefox\\".to_string(),
-            ],
-            None,
-        );
+                "c:\\program files\\windowsapps\\mozilla.firefox_*".to_string(),
+            ];
+            (title, profiles, allowed, None)
+        });
         let edge = (
             "Microsoft Edge — Пароли и Куки",
             local_p.join(r"Microsoft\Edge\User Data"),
@@ -566,7 +590,7 @@ impl GuardConfig {
                 .collect(),
             None,
         );
-        for (title, data_dir, allowed, publisher) in browser_candidates.into_iter().chain([edge, firefox]) {
+        for (title, data_dir, allowed, publisher) in browser_candidates.into_iter().chain([edge]).chain(firefox) {
             if !data_dir.exists() {
                 continue;
             }

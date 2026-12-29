@@ -106,10 +106,6 @@ impl IncidentResponder {
             return false;
         }
 
-        let mode = cfg.response_for(is_protected_app);
-        let status = respond_to_process(mode, pid, started);
-        let related = self.stop_related(cfg, mode, pid, started, &exe_lower);
-
         let mut category = if is_protected_app {
             classify_target_category(target_file)
         } else {
@@ -118,7 +114,36 @@ impl IncidentResponder {
         if cfg.is_impostor(&exe_lower, target_file) {
             category += ". Подпись программы неверна";
         }
-        self.report(cfg, (pid, started, &resolved_path), target_file, &category, detector_source, status, related);
+        let mode = cfg.response_for(is_protected_app);
+        self.respond(cfg, mode, (pid, started, &resolved_path), target_file, &category, detector_source);
+        true
+    }
+
+    fn respond(
+        &self,
+        cfg: &GuardConfig,
+        mode: ResponseMode,
+        (pid, started, path): (u32, u64, &str),
+        target: &Path,
+        category: &str,
+        detector: &str,
+    ) {
+        let status = respond_to_process(mode, pid, started);
+        let related = self.stop_related(cfg, mode, pid, started, &path.to_lowercase());
+        self.report(cfg, (pid, started, path), target, category, detector, status, related);
+    }
+
+    /// Stops a program for what it does rather than for a file it reads. As with the folders of
+    /// programs it is frozen rather than closed, unless the user wants otherwise.
+    pub fn stop(&self, cfg: &GuardConfig, pid: u32, detector: &str, target: &Path, what: &str) -> bool {
+        let Some((path, started)) = query_process_identity(pid) else {
+            // Gone already, but worth knowing.
+            return self.warn(cfg, pid, detector, target, what);
+        };
+        if pid == self.self_pid || !self.claim(pid, started, exe_name_lower(&path)) {
+            return false;
+        }
+        self.respond(cfg, cfg.response_for(true), (pid, started, &path), target, what, detector);
         true
     }
 
@@ -177,8 +202,9 @@ impl IncidentResponder {
             cfg.log_file.clone()
         };
 
+        let (category_shown, status_shown) = (crate::lang::t(category), crate::lang::t(&status_label));
         let log_line = format!(
-            "[{timestamp}] [INCIDENT] [{detector_source}] {category}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_label}\n{}",
+            "[{timestamp}] [INCIDENT] [{detector_source}] {category_shown}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_shown}\n{}",
             target_file.display(),
             related.iter().map(|p| format!("  -> Also:    {} (PID {})\n", p.name, p.pid)).collect::<String>()
         );

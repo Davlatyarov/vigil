@@ -5,7 +5,8 @@ use crate::audit::AuditSwitch;
 use crate::autostart::{current_user_sid, delete_task, install_dir, set_autostart};
 use crate::config::GuardConfig;
 use crate::decoys::{self, Homes};
-use crate::state::wide_null;
+use crate::lang::{t, Lang};
+use crate::state::{wide_null, wide_text};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -70,8 +71,9 @@ pub fn offer() -> Result<()> {
              •  положит файлы-ловушки с выдуманными данными, в том числе в AppData;\n\
              •  включит в Windows запись о чтении охраняемых файлов;\n\
              •  остановит программу, которая тронет ловушку или чужие данные. Её можно вернуть в журнале.\n\n\
-             Vigil дополняет антивирус, а не заменяет его. Удалить его можно в «Параметрах» Windows, \
-             ловушки исчезнут вместе с ним."
+             Раз в день Vigil ищет на GitHub новую версию и ставит её. Это можно выключить.\n\n\
+             Vigil бесплатен и даётся без гарантий. Он дополняет антивирус, а не заменяет его. Удалить его \
+             можно в «Параметрах» Windows, ловушки исчезнут вместе с ним."
         )
     };
     if ask(&text, MB_ICONINFORMATION) {
@@ -102,10 +104,18 @@ pub fn inform(text: &str) {
 }
 
 fn message(text: &str, kind: u32) -> i32 {
-    let (text, title) = (wide_null(text), wide_null("Vigil"));
+    let (text, title) = (wide_text(text), wide_null("Vigil"));
     unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), kind | MB_SETFOREGROUND)
     }
+}
+
+/// The terms, and what Vigil knows about the user.
+pub fn show_terms() {
+    inform(match Lang::current() {
+        Lang::Ru => include_str!("../LICENSE.txt"),
+        Lang::En => include_str!("../LICENSE.en.txt"),
+    });
 }
 
 /// Starts this program again with admin rights. Declining the question of Windows is no error.
@@ -192,10 +202,11 @@ pub fn create_shortcut(link: &Path, exe: &Path, dir: &Path) -> Result<()> {
          $s.TargetPath = '{exe}'; \
          $s.WorkingDirectory = '{}'; \
          $s.IconLocation = '{exe},0'; \
-         $s.Description = 'Vigil: защита сессий, паролей и буфера обмена'; \
+         $s.Description = '{}'; \
          $s.Save()",
         quoted(link),
         quoted(dir),
+        t("Vigil: защита сессий, паролей и буфера обмена"),
         exe = quoted(exe),
     );
     let out = Command::new("powershell.exe")
@@ -209,7 +220,7 @@ pub fn create_shortcut(link: &Path, exe: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Files that Vigil keeps in its folder, besides those with a changing ending.
-const OWN_FILES: [&str; 8] = [
+const OWN_FILES: [&str; 10] = [
     crate::ledger::FILE_NAME,
     "config.toml",
     "incidents.toml",
@@ -218,6 +229,8 @@ const OWN_FILES: [&str; 8] = [
     "admin-autostart.txt",
     "task.xml",
     "Vigil.new.exe",
+    crate::update::DOWNLOADED,
+    crate::update::TRIED,
 ];
 
 /// Takes away everything Vigil has put on this computer. No other copy may be running. Returns

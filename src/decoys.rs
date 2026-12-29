@@ -61,8 +61,12 @@ const OWNERS: [(&str, &[&str]); 7] = [
 
 /// One large file in each folder that stands before those of the user. Small ones are read within a
 /// moment, and a thief would be at the real files before it is frozen.
-const LARGE_FILES: [(&str, &str); 3] =
-    [("Wallets", "password_list.txt"), (DOCUMENTS_ROOT, "coins.dat"), ("Ledger Backup", "vault.kdbx")];
+const LARGE_FILES: [(&str, &str); 4] = [
+    ("", r"Wallets\coins.dat"),
+    ("Wallets", "password_list.txt"),
+    (DOCUMENTS_ROOT, "coins.dat"),
+    ("Ledger Backup", "vault.kdbx"),
+];
 
 const BROWSER_DB: &[u8] = include_bytes!("../assets/browser_logins.db");
 
@@ -251,7 +255,7 @@ fn free_name(path: &Path) -> PathBuf {
     let (stem, extension) = (part(path.file_stem()), part(path.extension()));
     let dot = if extension.is_empty() { "" } else { "." };
     (1..)
-        .map(|n| if n == 1 { "мой".to_string() } else { format!("мой {n}") })
+        .map(|n| crate::lang::t(&if n == 1 { "мой".to_string() } else { format!("мой {n}") }).into_owned())
         .map(|mark| path.with_file_name(format!("{stem} ({mark}){dot}{extension}")))
         .find(|new| fs::symlink_metadata(new).is_err())
         .unwrap()
@@ -1012,6 +1016,7 @@ fn all_decoys(seed: &str) -> Vec<Decoy> {
 
     for (root, file) in LARGE_FILES {
         let (group, place, make): (_, _, fn(&mut Random) -> Vec<u8>) = match root {
+            "" => (Wallet, Main, wallet_dat),
             DOCUMENTS_ROOT => (Wallet, Documents, wallet_dat),
             "Wallets" => (Credentials, Desktop, |r| as_text(&r.bytes(220))),
             _ => (Credentials, Downloads, password_vault),
@@ -1253,11 +1258,11 @@ mod tests {
     fn the_first_folders_hold_something_large() {
         for seed in ["A", "B", "C"] {
             let decoys = all_decoys(seed);
-            for place in [Place::Desktop, Place::Documents, Place::Downloads] {
+            for place in [Place::Main, Place::Desktop, Place::Documents, Place::Downloads] {
                 let large: Vec<_> = decoys.iter().filter(|d| d.place == place && d.filling > 0).collect();
                 assert_eq!(large.len(), 1, "{place:?}");
                 assert!((5 << 20..10 << 20).contains(&large[0].filling));
-                let expected = if place == Place::Documents { "Ловушка: криптокошелёк" } else { "Ловушка: пароли и токены" };
+                let expected = if matches!(place, Place::Main | Place::Documents) { "Ловушка: криптокошелёк" } else { "Ловушка: пароли и токены" };
                 assert_eq!(category(Path::new(&large[0].name)), expected, "{}", large[0].name);
                 assert!(large[0].name.contains('.'));
             }

@@ -466,8 +466,10 @@ fn record_and_neutralize_clipper(
     };
 
     let log_path = cfg.resolved_log_file(&ctx.base_dir);
+    let (what, detail, action) =
+        (crate::lang::t(&category), crate::lang::t(&target_desc), crate::lang::t(&status_label));
     let log_line = format!(
-        "[{timestamp}] [ANTI-CLIPPER] {category}\n  -> Detail:  {target_desc}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_label}\n"
+        "[{timestamp}] [ANTI-CLIPPER] {what}\n  -> Detail:  {detail}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {action}\n"
     );
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = f.write_all(log_line.as_bytes());

@@ -32,6 +32,9 @@ pub struct AppContext {
     pub first_close_notified: AtomicBool,
     pub is_elevated: bool,
     pub kernel_audit_active: AtomicBool,
+    /// The user wants to know whether there is a new version, and what came of it.
+    pub update_asked: AtomicBool,
+    pub update_note: Mutex<String>,
     /// Changed decoys the user has been told about.
     told_changed: Mutex<Vec<PathBuf>>,
 }
@@ -61,6 +64,8 @@ impl AppContext {
             first_close_notified: AtomicBool::new(false),
             is_elevated: is_process_elevated(),
             kernel_audit_active: AtomicBool::new(false),
+            update_asked: AtomicBool::new(false),
+            update_note: Mutex::new("Новая версия ещё не искалась".to_string()),
             told_changed: Mutex::new(Vec::new()),
         })
     }
@@ -314,6 +319,11 @@ pub fn reveal_in_explorer(file_path: &str) {
 
 pub fn open_folder_in_explorer(folder_path: &std::path::Path) {
     let _ = Command::new("explorer.exe").arg(folder_path).spawn();
+}
+
+/// For texts that the user gets to see.
+pub fn wide_text(s: &str) -> Vec<u16> {
+    wide_null(&crate::lang::t(s))
 }
 
 pub fn wide_null(s: &str) -> Vec<u16> {

@@ -11,6 +11,7 @@ mod browser_guard;
 mod filetrace;
 mod gui;
 mod incidents;
+mod lang;
 mod ledger;
 mod monitor;
 mod responder;
@@ -20,6 +21,7 @@ mod signature;
 mod state;
 mod storage;
 mod tray;
+mod update;
 
 use crate::autostart::{
     finish_admin_autostart, install_dir, is_admin_autostart_enabled, migrate_legacy_autostart,
@@ -30,10 +32,11 @@ use crate::config::{GuardConfig, ResponseMode};
 use crate::decoys::Homes;
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
 use crate::browser_guard::BrowserGuard;
+use crate::lang::Lang;
 use crate::filetrace::{FileTrace, WatchList};
 use crate::monitor::{is_process_elevated, poll_open_files, BrowserPoll, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
-use crate::state::{wide_null, AppContext};
+use crate::state::{wide_null, wide_text, AppContext};
 use crate::tray::{init_system_tray, send_tray_notification};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -66,6 +69,8 @@ fn run() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // Until the settings are read.
+    Lang::of_windows().use_it();
     let base_dir = detect_app_base_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() && setup::should_offer(&base_dir) {
@@ -111,7 +116,7 @@ fn run() -> Result<()> {
             "--elevated-relaunch" => {
                 elevated_relaunch = true;
             }
-            cmd @ ("--setup" | "--uninstall" | "--uninstall-now") => {
+            cmd @ ("--setup" | "--update" | "--uninstall" | "--uninstall-now") => {
                 setup_cmd = Some(cmd);
             }
             "--self-test" => {
@@ -124,6 +129,7 @@ fn run() -> Result<()> {
 
     match setup_cmd {
         Some("--setup") => return install(for_user.as_deref()),
+        Some("--update") => return install_update(for_user.as_deref()),
         Some("--uninstall") => return setup::offer_removal(),
         Some(_) => return uninstall(for_user.as_deref()),
         None => {}
@@ -144,6 +150,7 @@ fn run() -> Result<()> {
 
     let resolved_config_path = config_path.unwrap_or_else(|| base_dir.join("config.toml"));
     let mut cfg = GuardConfig::load_or_create(&resolved_config_path)?;
+    cfg.language.use_it();
     if let Some(m) = mode_override {
         cfg.response_mode = m;
         let _ = cfg.save(&resolved_config_path);
@@ -243,6 +250,9 @@ fn run_guard_locked(
         run_protection_worker(monitor_ctx);
     });
 
+    let update_ctx = Arc::clone(&ctx);
+    thread::spawn(move || update::keep_up_to_date(&update_ctx));
+
     // Run modern dark GUI Control Center window & Win32 message pump
     create_and_run_gui(Arc::clone(&ctx), start_in_background)?;
 
@@ -309,6 +319,30 @@ fn install(for_user: Option<&str>) -> Result<()> {
     anyhow::bail!("Vigil установлен, но не запустился. Откройте его из меню «Пуск».")
 }
 
+/// Started by the running copy, which has downloaded and checked this one. Shows no window.
+fn install_update(for_user: Option<&str>) -> Result<()> {
+    if !is_process_elevated() || !install_dir().join("config.toml").exists() {
+        anyhow::bail!("Обновлять нечего: Vigil не установлен.");
+    }
+    install_admin_autostart(&GuardConfig::default(), &install_dir(), for_user)?;
+    for _ in 0..3 {
+        if window_appears() {
+            return Ok(());
+        }
+        // The task may still have counted as running.
+        let _ = run_admin_task();
+    }
+    anyhow::bail!("Vigil установлен, но не запустился. Откройте его из меню «Пуск».")
+}
+
+/// Waits up to 5 s for the window of the installed copy, hidden or not.
+fn window_appears() -> bool {
+    (0..50).any(|_| {
+        thread::sleep(Duration::from_millis(100));
+        unsafe { !FindWindowW(wide_null("FalconGuardTacticalWindow").as_ptr(), std::ptr::null()).is_null() }
+    })
+}
+
 fn uninstall(for_user: Option<&str>) -> Result<()> {
     setup::check_user(for_user)?;
     if !is_process_elevated() {
@@ -328,7 +362,7 @@ fn uninstall(for_user: Option<&str>) -> Result<()> {
 }
 
 fn show_error(text: &str) {
-    let text = wide_null(text);
+    let text = wide_text(text);
     let title = wide_null("Vigil");
     unsafe {
         MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR);

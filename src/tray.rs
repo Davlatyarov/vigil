@@ -1,6 +1,6 @@
 use crate::autostart::{is_admin_autostart_enabled, is_autostart_enabled, set_autostart};
 use crate::config::ResponseMode;
-use crate::state::{load_brand_icon, open_folder_in_explorer, wide_null, AppContext};
+use crate::state::{load_brand_icon, open_folder_in_explorer, wide_null, wide_text, AppContext};
 use anyhow::{bail, Result};
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::Ordering;
@@ -342,7 +342,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     let count = ctx.incidents.lock().map(|s| s.records.len()).unwrap_or(0);
     let autostart = is_admin_autostart_enabled() || is_autostart_enabled();
 
-    let m_open = wide_null("Открыть Vigil");
+    let m_open = wide_text("Открыть Vigil");
     AppendMenuW(hmenu, MF_STRING, IDM_OPEN_APP, m_open.as_ptr());
 
     let status_txt = if active {
@@ -350,11 +350,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     } else {
         "Защита на паузе".to_string()
     };
-    let m_stat = wide_null(&status_txt);
+    let m_stat = wide_text(&status_txt);
     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, m_stat.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_shield = wide_null(if active {
+    let m_shield = wide_text(if active {
         "Поставить на паузу"
     } else {
         "Включить защиту"
@@ -362,9 +362,9 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_SHIELD, m_shield.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_term = wide_null("Нарушителя завершать");
-    let m_susp = wide_null("Нарушителя замораживать");
-    let m_alrt = wide_null("Только сообщать");
+    let m_term = wide_text("Нарушителя завершать");
+    let m_susp = wide_text("Нарушителя замораживать");
+    let m_alrt = wide_text("Только сообщать");
 
     AppendMenuW(
         hmenu,
@@ -387,10 +387,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_sim = wide_null("Проверить ловушки");
-    let m_clip = wide_null("Проверить буфер обмена");
-    let m_dec = wide_null("Открыть папку с ловушками");
-    let m_auto = wide_null("Запускать вместе с Windows");
+    let m_sim = wide_text("Проверить ловушки");
+    let m_clip = wide_text("Проверить буфер обмена");
+    let m_dec = wide_text("Открыть папку с ловушками");
+    let m_auto = wide_text("Запускать вместе с Windows");
 
     AppendMenuW(hmenu, MF_STRING, IDM_SIMULATE_ATTACK, m_sim.as_ptr());
     AppendMenuW(hmenu, MF_STRING, IDM_PROBE_CLIPPER, m_clip.as_ptr());
@@ -404,7 +404,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
 
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
-    let m_exit = wide_null("Выйти и отключить защиту");
+    let m_exit = wide_text("Выйти и отключить защиту");
     AppendMenuW(hmenu, MF_STRING, IDM_EXIT, m_exit.as_ptr());
 
     let mut pt: POINT = zeroed();
@@ -431,7 +431,7 @@ fn copy_wide_fixed(src: &str, dst: &mut [u16]) {
         *slot = 0;
     }
     let max_chars = dst.len() - 1;
-    for (i, ch) in src.encode_utf16().take(max_chars).enumerate() {
+    for (i, ch) in crate::lang::t(src).encode_utf16().take(max_chars).enumerate() {
         dst[i] = ch;
     }
 }
