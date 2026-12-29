@@ -2,6 +2,7 @@
 //! Security log tells the same about a second later and stays in use for what is missed here:
 //! mapped files, short names, links, and everything without a fresh open.
 
+use crate::browser_guard::ProcessEvent;
 use crate::canary::{is_browser_secret, is_extension_data, is_sensitive_protected_file, WatchedTargets};
 use crate::config::GuardConfig;
 use crate::state::wide_null;
@@ -25,6 +26,15 @@ use windows_sys::Win32::System::Threading::{
 pub const SESSION: &str = "VigilFileTrace";
 /// Microsoft-Windows-Kernel-File
 const KERNEL_FILE: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+/// Microsoft-Windows-Kernel-Process
+const KERNEL_PROCESS: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
+/// Some versions of Windows 11 leave out the start of processes. The first thread of a process tells
+/// the same, and is made by the one that really started it, whatever parent it gave the process.
+const THREAD_KEYWORD: u64 = 0x20;
+const THREAD_START: u16 = 3;
+/// Microsoft-Windows-Kernel-Audit-API-Calls
+const KERNEL_API: GUID = GUID::from_u128(0xe02a841c_75a3_4fa7_afc8_ae09cf9b7f23);
+const OPEN_PROCESS: u16 = 5;
 const KEYWORDS: u64 = 0x80 | 0x100; // create, read
 const CREATE: u16 = 12;
 const READ: u16 = 15;
@@ -86,6 +96,7 @@ impl WatchList {
 
 /// Called with the reader, the file, and whether the file belongs to a protected program.
 type OnRead = Box<dyn FnMut(u32, &Path, bool) + Send>;
+type OnProcess = Box<dyn FnMut(ProcessEvent) + Send>;
 
 struct Listener {
     list: Arc<RwLock<WatchList>>,
@@ -94,8 +105,20 @@ struct Listener {
     /// Guarded files just opened, by file object, with the program that opened them.
     opened: HashMap<u64, (u32, String, Instant)>,
     on_read: OnRead,
+    on_process: OnProcess,
     #[cfg(test)]
     events: Arc<AtomicU64>,
+}
+
+fn process_event(provider: &GUID, id: u16, by: u32, data: &[u8]) -> Option<ProcessEvent> {
+    let number = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    if provider.data1 == KERNEL_PROCESS.data1 && id == THREAD_START {
+        Some(ProcessEvent::Started { by, pid: number(0)? }).filter(|_| number(0) != Some(by))
+    } else if provider.data1 == KERNEL_API.data1 && id == OPEN_PROCESS && number(8)? == 0 {
+        Some(ProcessEvent::Opened { by, target: number(0)?, access: number(4)? })
+    } else {
+        None
+    }
 }
 
 impl Listener {
@@ -152,13 +175,20 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let record = &*record;
     let pid = record.EventHeader.ProcessId;
     let descriptor = &record.EventHeader.EventDescriptor;
-    // Version 1 of the events has been in use since Windows 8.
-    if record.UserData.is_null() || descriptor.Version == 0 || pid <= 4 || pid == std::process::id() {
+    if record.UserData.is_null() || pid <= 4 || pid == std::process::id() {
         return;
     }
     let data = std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize);
     let listener = &mut *(record.UserContext as *mut Listener);
-    listener.event(descriptor.Id, pid, data);
+    let provider = &record.EventHeader.ProviderId;
+    if provider.data1 != KERNEL_FILE.data1 {
+        if let Some(event) = process_event(provider, descriptor.Id, pid, data) {
+            (listener.on_process)(event);
+        }
+    } else if descriptor.Version > 0 {
+        // Version 1 of the events has been in use since Windows 8.
+        listener.event(descriptor.Id, pid, data);
+    }
 }
 
 fn drives() -> Vec<(String, String)> {
@@ -214,7 +244,7 @@ pub struct FileTrace {
 
 impl FileTrace {
     /// Needs admin rights; `None` if Windows does not allow it.
-    pub fn start(session: &str, list: WatchList, on_read: OnRead) -> Option<Self> {
+    pub fn start(session: &str, list: WatchList, on_read: OnRead, on_process: OnProcess) -> Option<Self> {
         // One left by a run that ended abruptly keeps the name taken.
         stop_session(session);
         let name = wide_null(session);
@@ -224,17 +254,14 @@ impl FileTrace {
             if StartTraceW(&mut handle, name.as_ptr(), &mut p.head) != ERROR_SUCCESS {
                 return None;
             }
-            let enabled = EnableTraceEx2(
-                handle,
-                &KERNEL_FILE,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                TRACE_LEVEL_INFORMATION as u8,
-                KEYWORDS,
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if enabled != ERROR_SUCCESS {
+            let enable = |provider: &GUID, keywords| {
+                let (on, level) = (EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION as u8);
+                EnableTraceEx2(handle, provider, on, level, keywords, 0, 0, std::ptr::null()) == ERROR_SUCCESS
+            };
+            // Without the other two it still hears about files.
+            enable(&KERNEL_PROCESS, THREAD_KEYWORD);
+            enable(&KERNEL_API, 0);
+            if !enable(&KERNEL_FILE, KEYWORDS) {
                 stop_session(session);
                 return None;
             }
@@ -247,6 +274,7 @@ impl FileTrace {
             drives: drives(),
             opened: HashMap::new(),
             on_read,
+            on_process,
             #[cfg(test)]
             events: Arc::clone(&events),
         });
@@ -290,7 +318,7 @@ impl FileTrace {
     }
 
     #[cfg(test)]
-    fn events(&self) -> u64 {
+    pub fn events(&self) -> u64 {
         self.events.load(Ordering::Relaxed)
     }
 }
@@ -320,6 +348,7 @@ mod tests {
             drives: vec![(r"\Device\HarddiskVolume3\".into(), r"C:\".into())],
             opened: HashMap::new(),
             on_read: Box::new(move |pid, path, app| tx.send((pid, path.to_path_buf(), app)).unwrap()),
+            on_process: Box::new(|_| {}),
             events: Arc::default(),
         };
         (l, rx)
@@ -338,6 +367,21 @@ mod tests {
         data.extend(object.to_le_bytes());
         data.extend([0u8; 24]);
         data
+    }
+
+    #[test]
+    fn process_events_are_understood() {
+        let data = |numbers: [u32; 3]| numbers.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        let started = process_event(&KERNEL_PROCESS, 3, 10, &data([20, 0, 0]));
+        // A program made a thread for itself.
+        assert_eq!(process_event(&KERNEL_PROCESS, 3, 20, &data([20, 0, 0])), None);
+        assert_eq!(started, Some(ProcessEvent::Started { by: 10, pid: 20 }));
+        let opened = process_event(&KERNEL_API, 5, 10, &data([20, 0x1010, 0]));
+        assert_eq!(opened, Some(ProcessEvent::Opened { by: 10, target: 20, access: 0x1010 }));
+        // Refused, something else, cut off.
+        assert_eq!(process_event(&KERNEL_API, 5, 10, &data([20, 0x1010, 0xC000_0022])), None);
+        assert_eq!(process_event(&KERNEL_API, 2, 10, &data([20, 0, 0])), None);
+        assert_eq!(process_event(&KERNEL_API, 5, 10, &[1, 2, 3]), None);
     }
 
     #[test]
@@ -385,6 +429,7 @@ mod tests {
             &format!("VigilFileTraceTest{}", std::process::id()),
             list,
             Box::new(move |_, path, _| tx.send(path.to_path_buf()).unwrap()),
+            Box::new(|_| {}),
         )
         .expect("session");
         let mut noticed = Vec::new();
@@ -430,10 +475,11 @@ mod tests {
             Box::new(move |pid, path, app| {
                 r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
             }),
+            Box::new(|_| {}),
         )
         .expect("session");
         std::fs::write(dir.with_extension("ready"), "").unwrap();
-        std::thread::sleep(Duration::from_secs(40));
+        std::thread::sleep(Duration::from_secs(std::env::var("VIGIL_GUARD_SECONDS").map_or(40, |s| s.parse().unwrap())));
         println!("events: {}", trace.events());
     }
 
@@ -466,6 +512,7 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
                 r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
             }),
+            Box::new(|_| {}),
         )
         .expect("session");
         let (before, start) = (cpu(), Instant::now());

@@ -681,9 +681,11 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        while find_file_users(&files).is_empty() && start.elapsed() < Duration::from_secs(20) {
+        // On a busy computer PowerShell takes its time, and an antivirus may look at the new file.
+        while find_file_users(&files) != [child.id()] && start.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(50));
         }
+        let waited = start.elapsed();
         let pids = find_file_users(&files);
 
         let mut cfg = GuardConfig::bare_for_tests();
@@ -717,7 +719,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let log = std::fs::read_to_string(&cfg.log_file).unwrap_or_default();
         let _ = std::fs::remove_file(&cfg.log_file);
-        assert_eq!(pids, vec![child.id()]);
+        assert_eq!(pids, vec![child.id()], "after {waited:?}");
         assert_eq!((own_hits, quick, full, first, again), (0, 0, 1, 1, 0), "{log}");
     }
 

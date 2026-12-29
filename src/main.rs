@@ -7,6 +7,7 @@ mod canvas;
 mod clipper;
 mod config;
 mod decoys;
+mod browser_guard;
 mod filetrace;
 mod gui;
 mod incidents;
@@ -28,6 +29,7 @@ use crate::canary::deploy_and_collect_targets;
 use crate::config::{GuardConfig, ResponseMode};
 use crate::decoys::Homes;
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
+use crate::browser_guard::BrowserGuard;
 use crate::filetrace::{FileTrace, WatchList};
 use crate::monitor::{is_process_elevated, poll_open_files, BrowserPoll, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
@@ -126,17 +128,18 @@ fn run() -> Result<()> {
         Some(_) => return uninstall(for_user.as_deref()),
         None => {}
     }
-    // The installed copy cannot write to its folder without admin rights.
-    if setup::is_installed_copy(&base_dir)
-        && !is_process_elevated()
-        && !is_admin_autostart_enabled()
-        && autostart_cmd.is_none()
-        && !run_self_test
-    {
-        if post_to_running_window(WM_APP_SHOW_WINDOW, 0) {
-            return Ok(());
+    // The installed copy can neither read nor write its settings without admin rights.
+    if setup::is_installed_copy(&base_dir) {
+        if is_process_elevated() {
+            let _ = setup::close_to_others(&base_dir);
+        } else {
+            if post_to_running_window(WM_APP_SHOW_WINDOW, 0)
+                || is_admin_autostart_enabled() && start_admin_task(start_in_background)
+            {
+                return Ok(());
+            }
+            return setup::run_elevated("--elevated-relaunch");
         }
-        return setup::run_elevated("--elevated-relaunch");
     }
 
     let resolved_config_path = config_path.unwrap_or_else(|| base_dir.join("config.toml"));
@@ -181,13 +184,8 @@ fn run() -> Result<()> {
     // Started by hand while admin autostart is set up: start the elevated copy instead.
     if !elevated_relaunch && !is_process_elevated() && is_admin_autostart_enabled() {
         drop(_singleton_guard);
-        if run_admin_task().is_ok() {
-            for _ in 0..50 {
-                thread::sleep(Duration::from_millis(100));
-                if start_in_background || post_to_running_window(WM_APP_SHOW_WINDOW, 0) {
-                    return Ok(());
-                }
-            }
+        if start_admin_task(start_in_background) {
+            return Ok(());
         }
         // The task did not come up: better to run without admin rights than not at all.
         return run_guard(base_dir, resolved_config_path, cfg, targets, start_in_background);
@@ -251,6 +249,15 @@ fn run_guard_locked(
     ctx.running.store(false, Ordering::SeqCst);
     let _ = monitor_thread.join();
     Ok(())
+}
+
+/// Starts the installed copy through its task and, unless in the background, shows its window.
+fn start_admin_task(in_background: bool) -> bool {
+    run_admin_task().is_ok()
+        && (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(100));
+            in_background || post_to_running_window(WM_APP_SHOW_WINDOW, 0)
+        })
 }
 
 /// Returns `false` if no Vigil window exists.
@@ -341,12 +348,19 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     // Hears of reads at once and reacts in its own thread; the audit log comes a second later.
     let start_trace = |cfg: &GuardConfig, targets: &crate::canary::WatchedTargets, responder: &IncidentResponder| {
         let (ctx, mut responder) = (Arc::clone(&ctx), responder.clone());
+        let (settings, warner, mut browsers) = (Arc::clone(&ctx), responder.clone(), BrowserGuard::new());
         FileTrace::start(
             filetrace::SESSION,
             WatchList::new(cfg, targets),
             Box::new(move |pid, path, of_app| {
                 let cfg = ctx.config.read().unwrap().clone();
                 responder.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", of_app);
+            }),
+            Box::new(move |event| {
+                if browsers.concerns(event) {
+                    let cfg = settings.config.read().unwrap().clone();
+                    browsers.look_at(&cfg, event, &warner);
+                }
             }),
         )
     };

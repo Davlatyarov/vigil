@@ -24,6 +24,14 @@ impl IncidentStatus {
     }
 }
 
+/// Another process of the same intruder, stopped together with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedProcess {
+    pub pid: u32,
+    pub started: u64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncidentRecord {
     pub id: u64,
@@ -38,6 +46,8 @@ pub struct IncidentRecord {
     #[serde(default)]
     pub process_started: u64,
     pub status: IncidentStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedProcess>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -119,6 +129,7 @@ pub fn classify_target_category(target_path: &Path) -> String {
         || lower.contains("brave")
         || lower.contains("opera")
         || lower.contains("firefox")
+        || lower.contains(r"\microsoft\edge\")
     {
         "Защита сессий браузера".to_string()
     } else {

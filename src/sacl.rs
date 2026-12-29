@@ -1,5 +1,5 @@
 //! The audit part (SACL) of a file's or folder's security settings. Needs admin rights, except
-//! for the text handling. Works on the text form (SDDL), e.g. `S:AI(AU;OICISA;CC;;;WD)`.
+//! for the text handling. Also who may open them at all (DACL). Works on the text form (SDDL), e.g. `S:AI(AU;OICISA;CC;;;WD)`.
 
 use crate::state::wide_null;
 use std::io;
@@ -11,10 +11,10 @@ use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, GetSecurityDescriptorSacl, InitializeAcl, LookupPrivilegeValueW, ACL,
-    ACL_REVISION, LUID_AND_ATTRIBUTES, SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
+    AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, InitializeAcl, LookupPrivilegeValueW, ACL,
+    ACL_REVISION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, PROTECTED_DACL_SECURITY_INFORMATION, SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
     SE_SECURITY_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    UNPROTECTED_SACL_SECURITY_INFORMATION,
+    UNPROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_SACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -162,6 +162,43 @@ pub fn read(path: &Path) -> io::Result<String> {
         let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
         LocalFree(text as *mut _);
         Ok(result)
+    }
+}
+
+/// Says who may open `path`, as text such as `D:(A;;FA;;;BA)`. With `alone`, what the folder above
+/// says counts no more. Everything below follows.
+pub fn set_access(path: &Path, sddl: &str, alone: bool) -> io::Result<()> {
+    let kind = if alone { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+    unsafe {
+        let mut descriptor = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_null(sddl).as_ptr(),
+            SDDL_REVISION,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let (mut present, mut defaulted) = (0, 0);
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) != 0;
+        // A missing list would let everybody in.
+        let result = if !ok || present == 0 || acl.is_null() {
+            Err(io::ErrorKind::InvalidInput.into())
+        } else {
+            check(SetNamedSecurityInfoW(
+                wide_null(&path.to_string_lossy()).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | kind,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null(),
+            ))
+        };
+        LocalFree(descriptor);
+        result
     }
 }
 

@@ -100,9 +100,9 @@ pub fn collect_browser_groups(cfg: &GuardConfig) -> Vec<(PathBuf, Vec<PathBuf>)>
         .collect()
 }
 
-/// Files of Chromium browsers with passwords, cookies, cards and login tokens. "Local State" and
+/// Files of browsers with passwords, cookies, cards and login tokens. "Local State" and
 /// "Preferences" are left out: harmless programs read them to list the profiles.
-const BROWSER_SECRETS: [&str; 14] = [
+const BROWSER_SECRETS: [&str; 20] = [
     "Login Data",
     "Login Data For Account",
     "Cookies",
@@ -117,6 +117,13 @@ const BROWSER_SECRETS: [&str; 14] = [
     "Ya Autofill Data For Account",
     "Device Bound Sessions",
     "trusted_vault.pb",
+    // Firefox
+    "logins.json",
+    "logins-backup.json",
+    "key4.db",
+    "key3.db",
+    "cookies.sqlite",
+    "formhistory.sqlite",
 ];
 
 pub fn is_browser_secret(path: &Path) -> bool {
@@ -150,7 +157,8 @@ fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for profile in std::iter::once(dir.to_path_buf()).chain(subdirs) {
         let network = profile.join("Network");
-        if !network.exists() && !profile.join("Preferences").exists() {
+        // The last one is what every profile of Firefox has, and a made-up one has not.
+        if !network.exists() && !profile.join("Preferences").exists() && !profile.join("prefs.js").exists() {
             continue;
         }
         if profile.file_name().is_some_and(|name| decoys::is_profile_name(&name.to_string_lossy())) && !profile.join("Preferences").exists() {
@@ -277,6 +285,9 @@ mod tests {
             r"Profile 7\Preferences",
             r"Profile 7\Ya Passman Data",
             r"ShaderCache\Cookies",
+            r"2x.default\key4.db",
+            r"ab.default\key4.db",
+            r"ab.default\prefs.js",
             r"Default\Local Extension Settings\abc\000003.log",
             r"Default\IndexedDB\chrome-extension_abc_0.indexeddb.leveldb\000003.log",
             r"Default\IndexedDB\https_example.com_0.indexeddb.leveldb\000003.log",
@@ -306,7 +317,8 @@ mod tests {
                 r"Default\Local Extension Settings",
                 r"Default\Login Data",
                 r"Default\Network\Cookies",
-                r"Profile 7\Ya Passman Data"
+                r"Profile 7\Ya Passman Data",
+                r"ab.default\key4.db"
             ]
         );
         let wallet = data.join(r"Default\Local Extension Settings\abc");

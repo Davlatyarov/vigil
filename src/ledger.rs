@@ -14,6 +14,9 @@ pub struct Ledger {
     /// Files the user has claimed: no decoy goes there again.
     #[serde(default)]
     kept: Vec<PathBuf>,
+    /// Folders that turned out to belong to a real program.
+    #[serde(default)]
+    given_up: Vec<PathBuf>,
     #[serde(default)]
     placed: Vec<Entry>,
 }
@@ -39,6 +42,10 @@ impl Ledger {
         self.placed.iter().any(|e| same(&e.path, path))
     }
 
+    pub fn all_placed(&self) -> Vec<PathBuf> {
+        self.placed.iter().map(|e| e.path.clone()).collect()
+    }
+
     pub fn is_kept(&self, path: &Path) -> bool {
         self.kept.iter().any(|p| same(p, path))
     }
@@ -62,6 +69,21 @@ impl Ledger {
 
     pub fn forget(&mut self, path: &Path) {
         self.placed.retain(|e| !same(&e.path, path));
+    }
+
+    pub fn is_given_up(&self, folder: &Path) -> bool {
+        self.given_up.iter().any(|p| same(p, folder))
+    }
+
+    pub fn give_up(&mut self, folder: &Path) {
+        if !self.is_given_up(folder) {
+            self.given_up.push(folder.to_path_buf());
+        }
+    }
+
+    /// The program is gone again.
+    pub fn reclaim(&mut self, folder: &Path) {
+        self.given_up.retain(|p| !same(p, folder));
     }
 
     pub fn keep(&mut self, path: &Path) {

@@ -151,6 +151,7 @@ pub fn prepare_admin_autostart(
 
     let dir = install_dir();
     fs::create_dir_all(&dir).with_context(|| format!("Нет доступа к {}", dir.display()))?;
+    crate::setup::close_to_others(&dir).context("Не удалось закрыть папку Vigil от других программ")?;
     let source = std::env::current_exe()?;
     if !is_same_file(&source, &dir.join("Vigil.exe")) {
         fs::copy(&source, dir.join("Vigil.new.exe")).context("Не удалось скопировать программу")?;
@@ -204,6 +205,7 @@ pub fn finish_admin_autostart() -> Result<()> {
     } else {
         Ok(())
     };
+    let _ = crate::setup::close_to_others(&dir);
     // Start whatever is installed even if the update failed.
     run_admin_task()?;
     swapped

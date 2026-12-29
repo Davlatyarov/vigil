@@ -1,6 +1,6 @@
 use crate::autostart::{is_admin_autostart_enabled, is_autostart_enabled, set_autostart};
 use crate::decoys::Answer;
-use crate::canvas::{trim_process_working_set, RectI, RendererCache};
+use crate::canvas::{trim_process_working_set, Pose, RectI, RendererCache};
 use crate::config::ResponseMode;
 use crate::incidents::{IncidentRecord, IncidentStatus};
 use crate::responder::{control_process, ProcessAction};
@@ -25,8 +25,12 @@ use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
-    MONITORINFO, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
+    UpdateWindow, MONITORINFO, PAINTSTRUCT,
+};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
@@ -42,17 +46,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetForegroundWindow, IsIconic, IsWindowVisible, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDC_HAND, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_CAPTURECHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 mod render;
@@ -181,11 +184,18 @@ struct Motion {
     opened: Option<f32>,
     /// Switches as last drawn.
     switches: Vec<SwitchShot>,
-    /// The scroll position on screen; the page moves from it to the wanted one.
-    shown_scroll: f32,
-    /// The handle of the scroll bar, and where it is coming from.
-    thumb: RectI,
-    thumb_from: Option<RectI>,
+    /// The part of the page that scrolls, how high all of its content is, and its movement.
+    area: RectI,
+    content_h: i32,
+    glide: Option<Glide>,
+    /// The mouse is at the scroll bar.
+    bar_hot: bool,
+    /// The scroll bar is held, this far below the top of its handle. It follows the mouse once
+    /// that has moved.
+    drag: Option<i32>,
+    follow: bool,
+    icons: Vec<IconShot>,
+    lively: Vec<IconMotion>,
     sliding: Vec<(RectI, Instant)>,
     /// The line under the current tab, and where it is coming from.
     tab_line: RectI,
@@ -204,6 +214,73 @@ struct SwitchShot {
     hovered: bool,
 }
 
+/// A page on its way to another scroll position. It keeps its speed when the goal changes, so many
+/// turns of the wheel make one movement.
+#[derive(Clone, Copy)]
+struct Glide {
+    position: f32,
+    speed: f32,
+    target: f32,
+    at: Instant,
+}
+
+impl Glide {
+    /// Pulled like by a spring that never swings over.
+    fn step(&mut self, seconds: f32) {
+        const PULL: f32 = 26.0;
+        let away = self.position - self.target;
+        let left = (-PULL * seconds).exp();
+        let push = (self.speed + PULL * away) * seconds;
+        self.position = self.target + (away + push) * left;
+        self.speed = (self.speed - PULL * push) * left;
+        if (self.position - self.target).abs() < 0.3 && self.speed.abs() < 10.0 {
+            (self.position, self.speed) = (self.target, 0.0);
+        }
+    }
+}
+
+/// An icon as last drawn, with all that is needed to draw it again.
+#[derive(Clone, Copy)]
+struct IconShot {
+    cell: RectI,
+    /// The button around it.
+    button: RectI,
+    clip: Option<RectI>,
+    glyph: &'static str,
+    small: bool,
+    under: u32,
+    color: u32,
+    hovered: bool,
+    /// Moves along with the page.
+    on_page: bool,
+}
+
+struct IconMotion {
+    cell: RectI,
+    glyph: &'static str,
+    /// From 0, at rest, to 1, under the mouse.
+    from: f32,
+    to: f32,
+    since: Instant,
+    /// Colours it is coming from.
+    under: u32,
+    color: u32,
+    clicked: Option<Instant>,
+}
+
+impl IconMotion {
+    fn hover(&self) -> f32 {
+        self.from + (self.to - self.from) * settle(self.since, HOVER_TIME)
+    }
+}
+
+/// From 0 to 1, slowing down.
+fn settle(since: Instant, time: Duration) -> f32 {
+    1.0 - (1.0 - since.elapsed().as_secs_f32() / time.as_secs_f32()).max(0.0).powi(3)
+}
+
+const HOVER_TIME: Duration = Duration::from_millis(420);
+const CLICK_TIME: Duration = Duration::from_millis(650);
 const PAGE_TIME: Duration = Duration::from_millis(250);
 const SHORT_TIME: Duration = Duration::from_millis(167);
 const WAVE_TIME: Duration = Duration::from_millis(1400);
@@ -277,6 +354,8 @@ impl GuiRuntimeState {
         self.motion = Motion {
             opened: Some(side),
             tab_line: self.motion.tab_line,
+            icons: std::mem::take(&mut self.motion.icons),
+            lively: std::mem::take(&mut self.motion.lively),
             // The next wave comes when the page has settled.
             wave_since: Some(Instant::now().checked_sub(WAVE_TIME).unwrap_or_else(Instant::now)),
             ..Motion::default()
@@ -285,6 +364,61 @@ impl GuiRuntimeState {
 }
 
 const FLASH_TIME: Duration = Duration::from_secs(6);
+
+impl GuiRuntimeState {
+    /// Lets the page glide to a scroll position.
+    fn scroll_to(&mut self, target: f32) {
+        let target = target.clamp(0.0, self.max_scroll as f32);
+        let now = Instant::now();
+        let glide = Glide { position: self.scroll as f32, speed: 0.0, target, at: now };
+        self.motion.glide.get_or_insert(glide).target = target;
+        // It would cover what scrolls.
+        if self.flash.take().is_some() {
+            STALE.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn scroll_goal(&self) -> f32 {
+        self.motion.glide.map_or(self.scroll as f32, |glide| glide.target)
+    }
+
+    fn at_scroll_bar(&self, scale: f32) -> bool {
+        self.max_scroll > 0 && render::scroll_bar(&self.motion, scale).contains(self.mouse_x, self.mouse_y)
+    }
+
+    /// The scroll position for the handle being held where the mouse is.
+    fn dragged_to(&self, held: i32, scale: f32) -> f32 {
+        let area = self.motion.area;
+        let way = area.h - render::thumb(&self.motion, 0.0, scale).h;
+        (self.mouse_y - held - area.y) as f32 / way.max(1) as f32 * self.max_scroll as f32
+    }
+
+    fn click_icon(&mut self) {
+        let (x, y) = (self.mouse_x, self.mouse_y);
+        let Some(shot) = self.motion.icons.iter().rfind(|shot| shot.button.contains(x, y)).copied() else {
+            return;
+        };
+        let known = self.motion.lively.iter_mut().find(|m| m.cell == shot.cell && m.glyph == shot.glyph);
+        if let Some(motion) = known {
+            motion.clicked = Some(Instant::now());
+        } else {
+            self.motion.lively.push(IconMotion { clicked: Some(Instant::now()), ..IconMotion::still(&shot) });
+        }
+    }
+}
+
+impl IconMotion {
+    fn still(shot: &IconShot) -> Self {
+        let at = f32::from(u8::from(shot.hovered));
+        let since = Instant::now();
+        let IconShot { cell, glyph, under, color, .. } = *shot;
+        Self { cell, glyph, from: at, to: at, since, under, color, clicked: None }
+    }
+}
+
+fn mouse_scale(hwnd: HWND) -> f32 {
+    get_window_dpi(hwnd) as f32 / 96.0
+}
 
 static GUI_CTX: OnceLock<Arc<AppContext>> = OnceLock::new();
 static GUI_STATE: OnceLock<Mutex<GuiRuntimeState>> = OnceLock::new();
@@ -335,8 +469,9 @@ pub fn create_and_run_gui(ctx: Arc<AppContext>, start_hidden: bool) -> Result<()
             CW_USEDEFAULT
         };
 
-        // Frameless modern custom window with native Windows snap, resize, and minimize/maximize support
-        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+        // An ordinary window whose frame is taken off in WM_NCCALCSIZE. Windows moves only such
+        // ones when they are minimized, restored, opened and hidden.
+        let style = WS_OVERLAPPEDWINDOW;
 
         let hwnd = CreateWindowExW(
             0,
@@ -518,6 +653,19 @@ fn get_window_dpi(hwnd: HWND) -> u32 {
     }
 }
 
+/// The mouse has left the window. Returns whether something was lit up under it.
+fn forget_mouse() -> bool {
+    let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) else {
+        return false;
+    };
+    if st.motion.drag.is_some() {
+        return false;
+    }
+    (st.mouse_x, st.mouse_y) = (-1, -1);
+    let hot = std::mem::take(&mut st.motion.bar_hot);
+    st.hovered_hit_idx.take().is_some() || hot
+}
+
 unsafe extern "system" fn gui_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -538,6 +686,15 @@ unsafe extern "system" fn gui_wnd_proc(
         // Strip standard gray Windows OS caption/frame completely while preserving native snapping & resizing!
         WM_NCCALCSIZE => {
             if wparam != 0 {
+                if IsZoomed(hwnd) != 0 {
+                    // Windows lets the frame of a maximized window hang over the edges of the
+                    // screen, and here the picture goes as far as the frame.
+                    let mut mi: MONITORINFO = zeroed();
+                    mi.cbSize = size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST_VAL), &mut mi) != 0 {
+                        *(lparam as *mut RECT) = mi.rcWork;
+                    }
+                }
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -547,11 +704,11 @@ unsafe extern "system" fn gui_wnd_proc(
             let screen_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
 
             let mut wr: RECT = zeroed();
-            GetWindowRect(hwnd, &mut wr);
-            let lx = screen_x - wr.left;
-            let ly = screen_y - wr.top;
-            let ww = wr.right - wr.left;
-            let wh = wr.bottom - wr.top;
+            GetClientRect(hwnd, &mut wr);
+            let mut origin: POINT = zeroed();
+            ClientToScreen(hwnd, &mut origin);
+            let (lx, ly) = (screen_x - origin.x, screen_y - origin.y);
+            let (ww, wh) = (wr.right, wr.bottom);
 
             let scale = get_window_dpi(hwnd) as f32 / 96.0;
             let border = (6.0 * scale).round() as i32;
@@ -620,6 +777,7 @@ unsafe extern "system" fn gui_wnd_proc(
         WM_ERASEBKGND => 1,
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED_VAL {
+                forget_mouse();
                 if let Some(rc_lock) = RENDER_CACHE.get() {
                     if let Ok(mut rc) = rc_lock.lock() {
                         rc.release_and_trim_ram();
@@ -627,6 +785,11 @@ unsafe extern "system" fn gui_wnd_proc(
                 }
             } else {
                 refresh(hwnd);
+                // Coming back, the picture has to be there before the window is.
+                let empty = RENDER_CACHE.get().is_some_and(|l| l.lock().is_ok_and(|c| c.canvas.is_none()));
+                if empty && IsWindowVisible(hwnd) != 0 {
+                    UpdateWindow(hwnd);
+                }
             }
             0
         }
@@ -670,10 +833,36 @@ unsafe extern "system" fn gui_wnd_proc(
             let mx = (lparam & 0xFFFF) as i16 as i32;
             let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let mut hover_changed = false;
+            let mut leave = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut leave);
+            let scale = mouse_scale(hwnd);
             if let Some(st_lock) = GUI_STATE.get() {
                 if let Ok(mut st) = st_lock.lock() {
+                    let moved = (st.mouse_x, st.mouse_y) != (mx, my);
                     st.mouse_x = mx;
                     st.mouse_y = my;
+                    if let Some(held) = st.motion.drag {
+                        if moved {
+                            st.motion.follow = true;
+                            let target = st.dragged_to(held, scale);
+                            st.scroll_to(target);
+                            drop(st);
+                            InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                        }
+                        return 0;
+                    }
+                    if st.motion.glide.is_some() {
+                        // What is under the mouse is found out when the page has come to rest.
+                        return 0;
+                    }
+                    let hot = st.at_scroll_bar(scale);
+                    hover_changed = hot != st.motion.bar_hot;
+                    st.motion.bar_hot = hot;
                     let new_idx = st.hit_regions.iter().rposition(|h| h.rect.contains(mx, my));
                     if new_idx != st.hovered_hit_idx {
                         st.hovered_hit_idx = new_idx;
@@ -684,6 +873,24 @@ unsafe extern "system" fn gui_wnd_proc(
             // Repaint ONLY when hovered control actually changes -> ZERO memory/CPU spikes on mouse move!
             if hover_changed {
                 refresh(hwnd);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if forget_mouse() {
+                refresh(hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let held = GUI_STATE
+                .get()
+                .is_some_and(|l| l.lock().is_ok_and(|mut st| st.motion.drag.take().is_some()));
+            if held {
+                if msg == WM_LBUTTONUP {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, std::ptr::null(), FALSE);
             }
             0
         }
@@ -705,18 +912,55 @@ unsafe extern "system" fn gui_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-            let notch = (72.0 * get_window_dpi(hwnd) as f32 / 96.0) as i32;
+            let way = delta as f32 / 120.0 * 100.0 * mouse_scale(hwnd);
+            let smooth = animations_on();
             if let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) {
-                st.scroll = (st.scroll - delta * notch / 120).clamp(0, st.max_scroll);
+                let target = (st.scroll_goal() - way).clamp(0.0, st.max_scroll as f32);
+                if target == st.scroll_goal() || st.motion.drag.is_some() {
+                    return 0;
+                }
+                if smooth {
+                    st.scroll_to(target.round());
+                } else {
+                    st.scroll = target.round() as i32;
+                    STALE.store(true, Ordering::Relaxed);
+                }
             }
-            refresh(hwnd);
+            InvalidateRect(hwnd, std::ptr::null(), FALSE);
             0
         }
         WM_LBUTTONDOWN => {
             let mx = (lparam & 0xFFFF) as i16 as i32;
             let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let scale = mouse_scale(hwnd);
+            let smooth = animations_on();
+            if let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) {
+                (st.mouse_x, st.mouse_y) = (mx, my);
+                if st.at_scroll_bar(scale) {
+                    let handle = render::thumb(&st.motion, st.scroll as f32, scale);
+                    let on_handle = (handle.y..handle.y + handle.h).contains(&my);
+                    let held = if on_handle { my - handle.y } else { handle.h / 2 };
+                    st.motion.follow = !smooth;
+                    let target = if on_handle { st.scroll as f32 } else { st.dragged_to(held, scale) };
+                    st.scroll_to(target);
+                    st.motion.drag = Some(held);
+                    drop(st);
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                    return 0;
+                }
+                if st.motion.glide.take().is_some() {
+                    // Stops where it is, so that the click meets what is seen under the mouse.
+                    drop(st);
+                    refresh(hwnd);
+                    UpdateWindow(hwnd);
+                }
+            }
             let clicked_action = GUI_STATE.get().and_then(|st_lock| {
-                let st = st_lock.lock().ok()?;
+                let mut st = st_lock.lock().ok()?;
+                if smooth {
+                    st.click_icon();
+                }
                 st.hit_regions
                     .iter()
                     .rev()
@@ -769,15 +1013,17 @@ unsafe extern "system" fn gui_wnd_proc(
                 let dpi = get_window_dpi(hwnd);
                 if let Some(Ok(mut cache)) = RENDER_CACHE.get().map(|l| l.lock()) {
                     if cache.prepare(hdc, w, h, dpi) {
-                        let RendererCache { canvas, fonts, fade, .. } = &mut *cache;
+                        let RendererCache { canvas, fonts, fade, strip, .. } = &mut *cache;
                         let (c, f) = (canvas.as_mut().unwrap(), fonts.as_ref().unwrap());
-                        moving = render::next_picture(IsZoomed(hwnd) != 0, c, fade, f, dpi as f32 / 96.0);
+                        moving = render::next_picture(IsZoomed(hwnd) != 0, c, fade, strip, f, dpi as f32 / 96.0);
                         c.present(hdc);
                     }
                 }
             }
 
             EndPaint(hwnd, &ps);
+            #[cfg(test)]
+            render::note_frame(drawn_at, moving.is_some());
             if let Some(moving) = moving {
                 next_frame(hwnd, moving, drawn_at);
             }
@@ -796,6 +1042,7 @@ unsafe extern "system" fn gui_wnd_proc(
                     .unwrap_or(true);
                 if min_to_tray && ctx.tray_hwnd.load(Ordering::Relaxed) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
+                    forget_mouse();
                     // Immediately free the 8MB offscreen GUI canvas when hidden in tray!
                     if let Some(rc_lock) = RENDER_CACHE.get() {
                         if let Ok(mut rc) = rc_lock.lock() {
@@ -1074,6 +1321,12 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
             if !exe_path.starts_with('<') {
                 ctx.update_config(|c| c.trust_program(&exe_path));
             }
+            let target = ctx.incidents.lock().ok().and_then(|store| {
+                store.records.iter().find(|r| r.id == rec_id).map(|r| PathBuf::from(&r.target_path))
+            });
+            if target.is_some_and(|target| ctx.leave_folder_to_owner(&target, &exe_path)) {
+                ctx.refresh_targets();
+            }
             let inc_path = ctx
                 .config
                 .read()
@@ -1201,16 +1454,21 @@ fn control_incident_process(
     rec_id: u64,
     action: ProcessAction,
 ) -> Result<(), String> {
-    let (pid, started) = ctx
+    let (pid, started, related) = ctx
         .incidents
         .lock()
         .ok()
         .and_then(|store| {
             let rec = store.records.iter().find(|r| r.id == rec_id)?;
-            Some((rec.pid, rec.process_started))
+            Some((rec.pid, rec.process_started, rec.related.clone()))
         })
         .ok_or_else(|| "Запись не найдена".to_string())?;
-    control_process(pid, started, action)
+    let result = control_process(pid, started, action);
+    for process in related {
+        // Some may be gone by now.
+        let _ = control_process(process.pid, process.started, action);
+    }
+    result
 }
 
 fn run_add_custom_protected_app_wizard(owner: HWND, ctx: &Arc<AppContext>) {

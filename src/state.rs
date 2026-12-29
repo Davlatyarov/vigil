@@ -99,6 +99,17 @@ impl AppContext {
         self.tell_about_changed_decoys();
     }
 
+    /// If `exe` has moved into the folder of this decoy, which was meant for it, the folder is its
+    /// own from now on. Whether `exe` can be believed is for the caller to decide.
+    pub fn leave_folder_to_owner(&self, decoy: &Path, exe: &str) -> bool {
+        let targets = self.targets.read().unwrap();
+        let Some(folder) = crate::decoys::folder_owned_by(&targets.among_programs, decoy, exe) else {
+            return false;
+        };
+        crate::decoys::give_up(&self.base_dir.join(crate::ledger::FILE_NAME), folder);
+        true
+    }
+
     fn tell_about_changed_decoys(&self) {
         let changed = self.targets.read().unwrap().changed_decoys.clone();
         let new: Vec<PathBuf> = {

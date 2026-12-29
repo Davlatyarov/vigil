@@ -1,4 +1,6 @@
 use crate::state::wide_null;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
@@ -74,6 +76,26 @@ pub struct FontBank {
     pub small: HFONT,
     pub icon: HFONT,
     pub icon_small: HFONT,
+    /// Icons that can be turned and scaled, made when first needed: glyph, and whether it is small.
+    shapes: RefCell<HashMap<(&'static str, bool), IconShape>>,
+    icon_face: &'static str,
+    scale: f32,
+}
+
+const FINE: i32 = 4;
+
+/// An icon drawn four times as large, to be scaled down again at any angle.
+struct IconShape {
+    size: i32,
+    cover: Vec<u8>,
+}
+
+/// How an icon lies in its place: turned by degrees, scaled, and moved by pixels.
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub angle: f32,
+    pub scale: f32,
+    pub dy: f32,
 }
 
 impl FontBank {
@@ -89,7 +111,26 @@ impl FontBank {
             small: make_font("Segoe UI", s(12), 400, false),
             icon: make_font(icons, s(17), 400, true),
             icon_small: make_font(icons, s(11), 400, true),
+            shapes: RefCell::default(),
+            icon_face: icons,
+            scale,
         }
+    }
+
+    fn make_shape(&self, glyph: &str, small: bool) -> Option<IconShape> {
+        let height = (if small { 11.0 } else { 17.0 } * self.scale).round() as i32 * FINE;
+        let size = height * 3 / 2;
+        let font = make_font(self.icon_face, -height, 400, true);
+        let shape = unsafe { OffscreenCanvas::new(std::ptr::null_mut(), size, size) }.map(|mut canvas| {
+            let r = RectI::new(0, 0, size, size);
+            canvas.fill_rect(r, 0);
+            canvas.draw_text(glyph, r, font, 0xFF_FFFF, TextAlign::Center, false);
+            IconShape { size, cover: canvas.snapshot().iter().map(|px| *px as u8).collect() }
+        });
+        unsafe {
+            DeleteObject(font as HGDIOBJ);
+        }
+        shape
     }
 }
 
@@ -171,6 +212,17 @@ pub struct RendererCache {
     pub fonts: Option<FontBank>,
     pub cached_dpi: u32,
     pub fade: Option<Fade>,
+    pub strip: Option<Strip>,
+}
+
+/// The scrolling part of a page, drawn once and longer than what is seen of it. While the page
+/// scrolls, only the right piece is copied out.
+pub struct Strip {
+    pub pixels: Vec<u32>,
+    pub area: RectI,
+    /// The scroll position of the first line, and the number of lines.
+    pub from: i32,
+    pub rows: i32,
 }
 
 /// The way from the picture on screen to the next one. Both are drawn once; the frames between
@@ -182,8 +234,6 @@ pub struct Fade {
     pub rect: RectI,
     /// A part whose new content also moves in from the side, by so many pixels.
     pub slide: Option<(RectI, f32)>,
-    /// A part whose content scrolls, with the positions of both pictures.
-    pub scroll: Option<(RectI, f32, f32)>,
     pub since: Instant,
 }
 
@@ -204,7 +254,7 @@ impl Fade {
         }
         let y0 = y0?;
         let rect = RectI::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
-        Some(Self { from, to, rect, slide: None, scroll: None, since: Instant::now() })
+        Some(Self { from, to, rect, slide: None, since: Instant::now() })
     }
 }
 
@@ -219,6 +269,7 @@ impl RendererCache {
         if need_new_canvas {
             self.canvas = None;
             self.fade = None;
+            self.strip = None;
             self.canvas = OffscreenCanvas::new(hdc, w, h);
         }
         if self.fonts.is_none() || self.cached_dpi != dpi {
@@ -232,6 +283,7 @@ impl RendererCache {
     pub fn release_and_trim_ram(&mut self) {
         self.canvas = None;
         self.fade = None;
+        self.strip = None;
         self.fonts = None;
         self.cached_dpi = 0;
         trim_process_working_set();
@@ -443,6 +495,68 @@ impl OffscreenCanvas {
         }
     }
 
+    pub fn pixel(&mut self, x: i32, y: i32) -> u32 {
+        if !RectI::new(0, 0, self.width, self.height).contains(x, y) {
+            return 0;
+        }
+        let at = (y * self.width + x) as usize;
+        self.pixels_mut()[at] & 0x00FF_FFFF
+    }
+
+    /// Draws an icon in the middle of `cell`. Every pixel is the average of 16 points.
+    pub fn draw_icon(&mut self, cell: RectI, fonts: &FontBank, glyph: &'static str, small: bool, pose: Pose, rgb: u32) {
+        let mut shapes = fonts.shapes.borrow_mut();
+        if !shapes.contains_key(&(glyph, small)) {
+            let Some(shape) = fonts.make_shape(glyph, small) else {
+                return;
+            };
+            shapes.insert((glyph, small), shape);
+        }
+        let shape = &shapes[&(glyph, small)];
+        let c = cell.intersect(&self.clip);
+        let stride = self.width;
+        let (mx, my) = (cell.x as f32 + cell.w as f32 / 2.0, cell.y as f32 + cell.h as f32 / 2.0 + pose.dy);
+        let (sin, cos) = pose.angle.to_radians().sin_cos();
+        let (fine, middle) = (FINE as f32 / pose.scale.max(0.1), shape.size as f32 / 2.0);
+        let buf = self.pixels_mut();
+        for y in c.y..c.y + c.h {
+            for x in c.x..c.x + c.w {
+                let mut sum = 0u32;
+                for i in 0..16 {
+                    let dx = x as f32 + (i % 4) as f32 / 4.0 + 0.125 - mx;
+                    let dy = y as f32 + (i / 4) as f32 / 4.0 + 0.125 - my;
+                    let sx = ((dx * cos + dy * sin) * fine + middle).floor() as i32;
+                    let sy = ((dy * cos - dx * sin) * fine + middle).floor() as i32;
+                    if (0..shape.size).contains(&sx) && (0..shape.size).contains(&sy) {
+                        sum += u32::from(shape.cover[(sy * shape.size + sx) as usize]);
+                    }
+                }
+                if sum > 0 {
+                    let i = (y * stride + x) as usize;
+                    buf[i] = alpha_blend_px(buf[i], rgb, (sum / 16) as u8);
+                }
+            }
+        }
+    }
+
+    /// Shows the piece of `strip` at a scroll position. Between two lines both count, so that slow
+    /// movement does not jump from one to the next.
+    pub fn draw_strip(&mut self, strip: &Strip, position: f32) {
+        let (area, stride) = (strip.area, self.width as usize);
+        let first = (position - strip.from as f32).clamp(0.0, (strip.rows - area.h).max(0) as f32);
+        let part = (first.fract() * 256.0) as u32;
+        let line = |y: i32| {
+            let at = (y.min(strip.rows - 1) * area.w) as usize;
+            &strip.pixels[at..at + area.w as usize]
+        };
+        let buf = self.pixels_mut();
+        for y in 0..area.h {
+            let at = (area.y + y) as usize * stride + area.x as usize;
+            let (this, next) = (line(first as i32 + y), line(first as i32 + y + 1));
+            mix_row(&mut buf[at..at + area.w as usize], this, next, next, part, 0);
+        }
+    }
+
     pub fn text_width(&mut self, text: &str, font: HFONT) -> i32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = SIZE { cx: 0, cy: 0 };
@@ -509,29 +623,6 @@ impl OffscreenCanvas {
                 let row = y * stride + x0 as usize..y * stride + x1.max(x0) as usize;
                 let to = &fade.to[row.clone()];
                 mix_row(&mut buf[row.clone()], &fade.from[row], to, to, new, 0);
-            }
-        }
-        if let Some((part, start, end)) = fade.scroll.filter(|_| new < 256) {
-            let position = start + (end - start) * t;
-            let (first, last) = (part.y, part.y + part.h);
-            let span = |y: i32| y as usize * stride + part.x as usize..y as usize * stride + (part.x + part.w) as usize;
-            // Every line that comes into view is in one of the two pictures.
-            let line = |y: i32, in_to: i32, in_from: i32| {
-                let (there, here) = (y + in_to, y + in_from);
-                if (first..last).contains(&there) {
-                    &fade.to[span(there)]
-                } else if (first..last).contains(&here) {
-                    &fade.from[span(here)]
-                } else {
-                    &fade.to[span(y)]
-                }
-            };
-            let (to_shift, from_shift) = (position - end, position - start);
-            let part_of_next = ((to_shift - to_shift.floor()) * 256.0) as u32;
-            let (in_to, in_from) = (to_shift.floor() as i32, from_shift.floor() as i32);
-            for y in first..last {
-                let next = line((y + 1).min(last - 1), in_to, in_from);
-                mix_row(&mut buf[span(y)], line(y, in_to, in_from), next, next, part_of_next, 0);
             }
         }
         let Some((part, distance)) = slide else {

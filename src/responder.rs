@@ -1,8 +1,9 @@
-use crate::config::{GuardConfig, ResponseMode};
-use crate::incidents::{classify_target_category, IncidentRecord, IncidentStatus};
+use crate::config::{is_admin_only, GuardConfig, ResponseMode};
+use crate::signature::{self, Signature};
+use crate::incidents::{classify_target_category, IncidentRecord, IncidentStatus, RelatedProcess};
 use crate::state::AppContext;
 use crate::tray::send_ephemeral_toast;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::zeroed;
@@ -41,6 +42,8 @@ impl HandledProcess {
 pub struct IncidentResponder {
     /// Last handled process per PID. Windows reuses PIDs, so the PID alone is not an identity.
     handled: Arc<Mutex<HashMap<u32, HandledProcess>>>,
+    /// Processes that were only warned about.
+    warned: Arc<Mutex<HashSet<(u32, u64)>>>,
     self_pid: u32,
     ctx: Option<Arc<AppContext>>,
 }
@@ -50,6 +53,7 @@ impl IncidentResponder {
         let self_pid = unsafe { GetCurrentProcessId() };
         Self {
             handled: Arc::default(),
+            warned: Arc::default(),
             self_pid,
             ctx,
         }
@@ -91,9 +95,8 @@ impl IncidentResponder {
 
         // A wallet just installed into a folder that held only decoys so far.
         if !is_protected_app
-            && self.ctx.as_ref().is_some_and(|c| {
-                crate::decoys::is_taken_over(&c.targets.read().unwrap().among_programs, target_file)
-            })
+            && (is_admin_only(&exe_lower) || matches!(signature::check(&exe_lower), Signature::Valid(_)))
+            && self.ctx.as_ref().is_some_and(|c| c.leave_folder_to_owner(target_file, &exe_lower))
         {
             return false;
         }
@@ -103,13 +106,10 @@ impl IncidentResponder {
             return false;
         }
 
-        let status = respond_to_process(cfg.response_for(is_protected_app), pid, started);
+        let mode = cfg.response_for(is_protected_app);
+        let status = respond_to_process(mode, pid, started);
+        let related = self.stop_related(cfg, mode, pid, started, &exe_lower);
 
-        let timestamp = format_local_timestamp();
-        let proc_short = Path::new(&resolved_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| resolved_path.clone());
         let mut category = if is_protected_app {
             classify_target_category(target_file)
         } else {
@@ -118,6 +118,40 @@ impl IncidentResponder {
         if cfg.is_impostor(&exe_lower, target_file) {
             category += ". Подпись программы неверна";
         }
+        self.report(cfg, (pid, started, &resolved_path), target_file, &category, detector_source, status, related);
+        true
+    }
+
+    /// Tells about a program without stopping it, once. It stays under watch: if it goes for guarded
+    /// files as well, it is stopped for that.
+    pub fn warn(&self, cfg: &GuardConfig, pid: u32, detector: &str, target: &Path, what: &str) -> bool {
+        let (path, started) = query_process_identity(pid).unwrap_or_else(|| (format!("<unknown_pid_{pid}>"), 0));
+        if pid == self.self_pid
+            || self.already_handled(pid, started, &exe_name_lower(&path))
+            || !self.warned.lock().unwrap().insert((pid, started))
+        {
+            return false;
+        }
+        self.report(cfg, (pid, started, &path), target, what, detector, IncidentStatus::AlertOnly, Vec::new());
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        &self,
+        cfg: &GuardConfig,
+        (pid, started, resolved_path): (u32, u64, &str),
+        target_file: &Path,
+        category: &str,
+        detector_source: &str,
+        status: IncidentStatus,
+        related: Vec<RelatedProcess>,
+    ) {
+        let timestamp = format_local_timestamp();
+        let proc_short = Path::new(resolved_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| resolved_path.to_string());
         let status_label = status.label_ru();
 
         let rec = IncidentRecord {
@@ -125,12 +159,13 @@ impl IncidentResponder {
             timestamp: timestamp.clone(),
             pid,
             process_name: proc_short.clone(),
-            process_path: resolved_path.clone(),
+            process_path: resolved_path.to_string(),
             target_path: target_file.to_string_lossy().to_string(),
-            category: category.clone(),
+            category: category.to_string(),
             detector: detector_source.to_string(),
             process_started: started,
-            status,
+            status: status.clone(),
+            related: related.clone(),
         };
 
         let log_path = if let Some(ref c) = self.ctx {
@@ -143,16 +178,22 @@ impl IncidentResponder {
         };
 
         let log_line = format!(
-            "[{timestamp}] [INCIDENT] [{detector_source}] {category}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_label}\n",
-            target_file.display()
+            "[{timestamp}] [INCIDENT] [{detector_source}] {category}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_label}\n{}",
+            target_file.display(),
+            related.iter().map(|p| format!("  -> Also:    {} (PID {})\n", p.name, p.pid)).collect::<String>()
         );
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
             let _ = file.write_all(log_line.as_bytes());
         }
 
-        let toast_title = "Поймана подозрительная программа";
+        let toast_title = if status == IncidentStatus::AlertOnly {
+            "Подозрительная программа"
+        } else {
+            "Поймана подозрительная программа"
+        };
         let toast_body = format!(
-            "{proc_short} (PID {pid})\n{category}\n{status_label}"
+            "{proc_short} (PID {pid})\n{category}\n{status_label}{}",
+            if related.is_empty() { String::new() } else { format!(", и вместе с ней ещё {}", related.len()) }
         );
 
         if let Some(ref c) = self.ctx {
@@ -174,7 +215,6 @@ impl IncidentResponder {
             send_ephemeral_toast(toast_title, &toast_body, true);
         }
 
-        true
     }
 
     /// Quick check whether a process holding some watched file has to be looked at closely.
@@ -189,6 +229,46 @@ impl IncidentResponder {
         !cfg.is_globally_trusted(&exe_lower)
             && (check_apps || !cfg.is_allowed_in_some_app(&exe_lower))
             && !self.already_handled(pid, started, &exe_name_lower(&path))
+    }
+
+    /// Stops what belongs to the same intruder: the program that started it, what it has started,
+    /// and its other copies. Returns those that were stopped.
+    fn stop_related(
+        &self,
+        cfg: &GuardConfig,
+        mode: ResponseMode,
+        pid: u32,
+        started: u64,
+        exe_lower: &str,
+    ) -> Vec<RelatedProcess> {
+        let mut stopped = Vec::new();
+        if mode == ResponseMode::Alert || started == 0 {
+            return stopped;
+        }
+        let may_belong = |path: &str| {
+            !is_admin_only(path)
+                && !cfg.is_globally_trusted(path)
+                && !cfg.is_allowed_in_some_app(path)
+                && !matches!(signature::check(path), Signature::Valid(_))
+        };
+        // Again until nothing new turns up: one of them may have started another meanwhile.
+        for _ in 0..3 {
+            let mut found = false;
+            for process in related_processes(&running_processes(), pid, started, exe_lower, self.self_pid, &may_belong) {
+                if !self.claim(process.pid, process.started, process.name.to_lowercase()) {
+                    continue;
+                }
+                let status = respond_to_process(mode, process.pid, process.started);
+                if matches!(status, IncidentStatus::Suspended | IncidentStatus::Terminated) {
+                    stopped.push(process);
+                    found = true;
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+        stopped
     }
 
     fn already_handled(&self, pid: u32, started: u64, exe_name: &str) -> bool {
@@ -249,9 +329,8 @@ pub fn query_process_identity(pid: u32) -> Option<(String, u64)> {
     }
 }
 
-/// Programs of running Telegram copies, going by their names alone.
-pub fn running_messengers() -> Vec<PathBuf> {
-    const NAMES: [&str; 4] = ["telegram.exe", "ayugram.exe", "kotatogram.exe", "64gram.exe"];
+/// PID, PID of the process that started it, and name in lower case.
+pub fn running_processes() -> Vec<(u32, u32, String)> {
     let mut found = Vec::new();
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -264,13 +343,92 @@ pub fn running_messengers() -> Vec<PathBuf> {
         while more {
             let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
-            if NAMES.contains(&name.as_str()) {
-                let path = query_process_image_path(entry.th32ProcessID).map(PathBuf::from);
-                found.extend(path.filter(|p| !found.contains(p)));
-            }
+            found.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
             more = Process32NextW(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
+    }
+    found
+}
+
+/// Parts of Windows that must never be frozen, whoever started them.
+const VITAL: [&str; 10] = [
+    "explorer.exe", "svchost.exe", "services.exe", "lsass.exe", "csrss.exe", "wininit.exe",
+    "winlogon.exe", "smss.exe", "dwm.exe", "sihost.exe",
+];
+
+/// Processes that act together with `pid`. `may_belong` tells for the path of a program whether it
+/// can be part of an intruder; installed, signed and trusted ones are not.
+fn related_processes(
+    all: &[(u32, u32, String)],
+    pid: u32,
+    started: u64,
+    exe_lower: &str,
+    self_pid: u32,
+    may_belong: &dyn Fn(&str) -> bool,
+) -> Vec<RelatedProcess> {
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()).to_lowercase() + "\\";
+    let identify = |pid: u32| {
+        query_process_identity(pid).filter(|(_, at)| *at != 0).map(|(path, at)| (path.to_lowercase(), at))
+    };
+    let mut found: Vec<RelatedProcess> = Vec::new();
+    let add = |found: &mut Vec<RelatedProcess>, pid: u32, started: u64, path: &str| {
+        found.push(RelatedProcess { pid, started, name: exe_name_lower(path) });
+    };
+    let is_known = |found: &[RelatedProcess], id: u32| {
+        id == 0 || id == 4 || id == pid || id == self_pid || found.iter().any(|p| p.pid == id)
+    };
+
+    // Upwards, until something that is no part of it. A "parent" younger than its child has only
+    // got the PID of the real one.
+    let mut current = (pid, started);
+    while let Some((_, parent, _)) = all.iter().find(|(id, ..)| *id == current.0) {
+        let Some((path, at)) = identify(*parent) else { break };
+        if is_known(&found, *parent) || at > current.1 || !may_belong(&path) {
+            break;
+        }
+        add(&mut found, *parent, at, &path);
+        current = (*parent, at);
+    }
+
+    // Other copies of it, unless it is an installed program such as an interpreter.
+    if may_belong(exe_lower) {
+        for (id, _, name) in all.iter().filter(|(_, _, name)| *name == exe_name_lower(exe_lower)) {
+            if !is_known(&found, *id) && !VITAL.contains(&name.as_str()) {
+                if let Some((path, at)) = identify(*id).filter(|(path, _)| path == exe_lower) {
+                    add(&mut found, *id, at, &path);
+                }
+            }
+        }
+    }
+
+    // Downwards from all of them. Tools of Windows, such as a command line, act for whoever
+    // started them.
+    let mut parents: Vec<(u32, u64)> = std::iter::once((pid, started)).chain(found.iter().map(|p| (p.pid, p.started))).collect();
+    while let Some((parent, since)) = parents.pop() {
+        for (id, _, name) in all.iter().filter(|(_, by, _)| *by == parent) {
+            if is_known(&found, *id) || VITAL.contains(&name.as_str()) {
+                continue;
+            }
+            let Some((path, at)) = identify(*id) else { continue };
+            if at >= since && (path == exe_lower || path.starts_with(&windows) || may_belong(&path)) {
+                add(&mut found, *id, at, &path);
+                parents.push((*id, at));
+            }
+        }
+    }
+    found
+}
+
+/// Programs of running Telegram copies, going by their names alone.
+pub fn running_messengers() -> Vec<PathBuf> {
+    const NAMES: [&str; 4] = ["telegram.exe", "ayugram.exe", "kotatogram.exe", "64gram.exe"];
+    let mut found = Vec::new();
+    for (pid, _, name) in running_processes() {
+        if NAMES.contains(&name.as_str()) {
+            let path = query_process_image_path(pid).map(PathBuf::from);
+            found.extend(path.filter(|p| !found.contains(p)));
+        }
     }
     found
 }
@@ -398,6 +556,80 @@ mod tests {
         assert_eq!(control_process(pid, started, ProcessAction::Resume), Ok(()));
         assert_eq!(control_process(pid, started, ProcessAction::Terminate), Ok(()));
         assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    #[ignore = "helper of the next test"]
+    fn act_as_intruder() {
+        match std::env::var("VIGIL_INTRUDER_DEPTH").as_deref() {
+            Ok("0") => drop(spawn_idle_child().wait()),
+            Ok(_) => {
+                let mut next = Command::new(std::env::current_exe().unwrap());
+                next.creation_flags(0x0800_0000).args(["act_as_intruder", "--ignored"]);
+                next.env("VIGIL_INTRUDER_DEPTH", "0").stdout(Stdio::null());
+                drop(next.spawn().unwrap().wait());
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn a_whole_group_of_processes_is_stopped() {
+        // A copy of this program: outside of Windows and not an installed one.
+        let dir = std::env::temp_dir().join(format!("vigil-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let thief = dir.join("thief.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &thief).unwrap();
+        let start = |depth: &str| {
+            Command::new(&thief)
+                .creation_flags(0x0800_0000)
+                .args(["act_as_intruder", "--ignored"])
+                .env("VIGIL_INTRUDER_DEPTH", depth)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut first = start("1");
+        let mut copy = start("0");
+        let mut bystander = spawn_idle_child();
+        let children = |parent: u32| -> Vec<(u32, String)> {
+            running_processes().into_iter().filter(|(_, by, _)| *by == parent).map(|(id, _, name)| (id, name)).collect()
+        };
+        let child_of = |parent: u32, wanted: &str| {
+            for _ in 0..100 {
+                if let Some((id, _)) = children(parent).into_iter().find(|(_, name)| name == wanted) {
+                    return id;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("no {wanted} under {parent}");
+        };
+        let middle = child_of(first.id(), "thief.exe");
+        let ping = child_of(middle, "ping.exe");
+        let ping_of_copy = child_of(copy.id(), "ping.exe");
+
+        // The one in the middle is caught: its parent, its child, its copy and the child of that.
+        let (path, started) = query_process_identity(middle).unwrap();
+        let of_thief = |path: &str| path.ends_with(r"\thief.exe");
+        let group = related_processes(&running_processes(), middle, started, &path.to_lowercase(), std::process::id(), &of_thief);
+        let ids: Vec<u32> = group.iter().map(|p| p.pid).collect();
+        for wanted in [first.id(), ping, copy.id(), ping_of_copy] {
+            assert!(ids.contains(&wanted), "{wanted} not in {group:?}");
+        }
+        assert!(!ids.contains(&bystander.id()) && !ids.contains(&middle) && !ids.contains(&std::process::id()));
+        // Installed programs keep running, even if the intruder has started them.
+        let none = related_processes(&running_processes(), first.id(), query_process_identity(first.id()).unwrap().1, "x", std::process::id(), &|_| false);
+        assert!(none.iter().all(|p| p.name != "thief.exe"), "{none:?}");
+
+        control_process(middle, started, ProcessAction::Terminate).unwrap();
+        for process in &group {
+            let _ = control_process(process.pid, process.started, ProcessAction::Terminate);
+        }
+        assert!(first.wait().is_ok() && copy.wait().is_ok());
+        assert!(bystander.try_wait().unwrap().is_none(), "not part of the group");
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

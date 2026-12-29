@@ -37,6 +37,18 @@ pub fn is_installed_copy(base_dir: &Path) -> bool {
     base_dir.to_string_lossy().eq_ignore_ascii_case(&install_dir().to_string_lossy())
 }
 
+/// Settings, journal and the list of decoys are for administrators only: they say where the decoys
+/// are. Everybody may still start the program and see what is in the folder.
+pub fn close_to_others(dir: &Path) -> std::io::Result<()> {
+    const READ_AND_RUN: &str = "0x1200a9;;;BU";
+    crate::sacl::set_access(dir, &format!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;{READ_AND_RUN})"), true)?;
+    let exe = dir.join("Vigil.exe");
+    if exe.exists() {
+        crate::sacl::set_access(&exe, &format!("D:(A;;{READ_AND_RUN})"), false)?;
+    }
+    Ok(())
+}
+
 /// A fresh download: neither installed nor used from this folder before.
 pub fn should_offer(base_dir: &Path) -> bool {
     !is_installed_copy(base_dir)
@@ -336,10 +348,26 @@ mod tests {
         prepare_admin_autostart(&cfg, &dir, None).unwrap();
         fs::rename(dir.join("Vigil.new.exe"), dir.join("Vigil.exe")).unwrap();
         register().unwrap();
+        close_to_others(&dir).unwrap();
         let decoys = decoys::deploy(&cfg, &homes(home.join("Backups")), &dir.join(crate::ledger::FILE_NAME)).unwrap();
         assert!(!decoys.files.is_empty());
         assert!(in_registry() && task_exists() && is_admin_autostart_enabled());
         assert!(start_menu_link().exists());
+
+        // Ordinary programs can start Vigil, but not read where the decoys are.
+        let access = |name: &str| {
+            let command = format!("(Get-Acl -LiteralPath '{}').Sddl", dir.join(name).display());
+            let out = Command::new("powershell.exe").args(["-NoProfile", "-Command", &command]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for secret in ["config.toml", crate::ledger::FILE_NAME, "admin-autostart.txt"] {
+            let access = access(secret);
+            assert!(access.contains(";BA)"), "{access}");
+            for others in [";BU)", ";WD)", ";AU)", ";AC)", ";IU)"] {
+                assert!(!access.contains(others), "{secret}: {access}");
+            }
+        }
+        assert!(access("Vigil.exe").contains("0x1200a9;;;BU)"));
 
         // An update keeps the settings.
         fs::write(dir.join("incidents.toml"), "records = []\n").unwrap();

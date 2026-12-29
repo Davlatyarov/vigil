@@ -2,7 +2,7 @@
 //! Pages only read state and register clickable areas; the actions live in `gui.rs`.
 
 use super::*;
-use crate::canvas::{mix, Fade, FontBank, OffscreenCanvas, TextAlign};
+use crate::canvas::{mix, Fade, FontBank, OffscreenCanvas, Strip, TextAlign};
 use crate::setup::{is_installed_copy, VERSION};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
@@ -57,9 +57,29 @@ struct Ui<'a> {
     switches: Vec<SwitchShot>,
     tab_line: RectI,
     wave_place: Option<RectI>,
+    icons: Vec<IconShot>,
+    /// So much longer the scrolling part is drawn than it is on the window.
+    extra: i32,
 }
 
-impl Ui<'_> {
+impl<'a> Ui<'a> {
+    fn new(c: &'a mut OffscreenCanvas, f: &'a FontBank, scale: f32, mouse: (i32, i32)) -> Self {
+        Self {
+            c,
+            f,
+            scale,
+            mouse,
+            clip: None,
+            hits: Vec::with_capacity(64),
+            rows: Vec::new(),
+            switches: Vec::new(),
+            tab_line: RectI::default(),
+            wave_place: None,
+            icons: Vec::new(),
+            extra: 0,
+        }
+    }
+
     fn s(&self, v: i32) -> i32 {
         (v as f32 * self.scale).round() as i32
     }
@@ -129,13 +149,24 @@ impl Ui<'_> {
         right - w - self.s(8)
     }
 
-    fn icon_button(&mut self, r: RectI, glyph: &str, action: UiAction) {
+    /// An icon that moves under the mouse and when its button is clicked.
+    fn live_icon(&mut self, button: RectI, at: RectI, glyph: &'static str, small: bool, color: u32, hovered: bool) {
+        let size = self.s(24);
+        let cell = RectI::new(at.x + (at.w - size) / 2, at.y + (at.h - size) / 2, size, size);
+        let under = self.c.pixel(cell.x, cell.y);
+        let on_page = self.clip.is_some();
+        let shot = IconShot { cell, button: self.visible(button), clip: self.clip, glyph, small, under, color, hovered, on_page };
+        self.c.draw_icon(cell, self.f, glyph, small, pose(glyph, f32::from(u8::from(hovered)), 0.0, self.scale), color);
+        self.icons.push(shot);
+    }
+
+    fn icon_button(&mut self, r: RectI, glyph: &'static str, action: UiAction) {
         let hov = self.hover(r);
         if hov {
             let radius = self.s(5);
             self.c.fill_round_rect(r, radius, CONTROL_HOVER);
         }
-        self.centered(glyph, r, self.f.icon, if hov { TEXT } else { TEXT_MID });
+        self.live_icon(r, r, glyph, false, if hov { TEXT } else { TEXT_MID }, hov);
         self.hit(r, action);
     }
 
@@ -209,6 +240,52 @@ impl Ui<'_> {
     }
 }
 
+/// How an icon lies: `hover` goes from 0 to 1 as the mouse comes to it, `click` from 0 to 1 after a
+/// click. At both ends of a click it looks the same.
+fn pose(glyph: &str, hover: f32, click: f32, scale: f32) -> Pose {
+    let press = (click * std::f32::consts::PI).sin();
+    let mut pose = Pose { angle: 0.0, scale: 1.0 - 0.16 * press, dy: 0.0 };
+    match glyph {
+        I_SETTINGS => (pose.angle, pose.scale) = (90.0 * hover + 180.0 * click, 1.0),
+        I_HISTORY => (pose.angle, pose.scale) = (-40.0 * hover - 360.0 * click, 1.0),
+        I_CLOSE => pose.angle = 90.0 * hover,
+        I_HOME => {
+            pose.dy = -1.5 * hover * scale;
+            pose.scale += 0.06 * hover;
+        }
+        I_MINIMIZE => pose.dy = 2.0 * hover * scale,
+        I_DELETE => {
+            pose.angle = 14.0 * (hover * std::f32::consts::TAU).sin();
+            pose.scale += 0.08 * hover;
+        }
+        _ => pose.scale += 0.14 * hover,
+    }
+    pose
+}
+
+/// Where the scroll bar can be taken hold of.
+pub fn scroll_bar(motion: &Motion, scale: f32) -> RectI {
+    let a = motion.area;
+    RectI::new(a.x + a.w, a.y, (19.0 * scale).round() as i32, a.h)
+}
+
+/// The handle of the scroll bar at a scroll position.
+pub fn thumb(motion: &Motion, position: f32, scale: f32) -> RectI {
+    let (a, content_h) = (motion.area, motion.content_h.max(1));
+    let max_scroll = (content_h - a.h).max(1) as f32;
+    let s = |v: f32| (v * scale).round() as i32;
+    let h = (a.h * a.h / content_h).max(s(32.0)).min(a.h);
+    let y = a.y + ((a.h - h) as f32 * (position / max_scroll).clamp(0.0, 1.0)).round() as i32;
+    let w = s(if motion.bar_hot || motion.drag.is_some() { 8.0 } else { 4.0 });
+    RectI::new(a.x + a.w + s(9.0) - w / 2, y, w, h)
+}
+
+fn draw_thumb(canvas: &mut OffscreenCanvas, motion: &Motion, position: f32, scale: f32) {
+    let r = thumb(motion, position, scale);
+    let color = if motion.drag.is_some() { 0x8A8A8A } else if motion.bar_hot { 0x727272 } else { THUMB };
+    canvas.fill_round_rect(r, r.w / 2, color);
+}
+
 /// `at` is 0 when off, 1 when on, and between them while the knob is on its way.
 fn draw_switch(canvas: &mut OffscreenCanvas, shot: &SwitchShot, at: f32, scale: f32) {
     let s = |v: i32| (v as f32 * scale).round() as i32;
@@ -248,6 +325,7 @@ pub fn next_picture(
     maximized: bool,
     canvas: &mut OffscreenCanvas,
     fade: &mut Option<Fade>,
+    strip: &mut Option<Strip>,
     fonts: &FontBank,
     scale: f32,
 ) -> Option<RectI> {
@@ -255,21 +333,21 @@ pub fn next_picture(
     let state = GUI_STATE.get()?;
     let mut st = state.lock().ok()?;
     if STALE.swap(false, Ordering::Relaxed) || !canvas.is_drawn {
-        let animated = canvas.is_drawn && animations_on();
+        // A page that scrolls has no time for fading.
+        let animated = canvas.is_drawn && animations_on() && st.motion.glide.is_none();
+        *strip = None;
         let opened = st.motion.opened.take();
         let (old_switches, old_line) = (std::mem::take(&mut st.motion.switches), st.motion.tab_line);
-        let (old_scroll, old_thumb) = (st.motion.shown_scroll, st.motion.thumb);
-        let scrolls = opened.is_none() && old_scroll != st.scroll as f32;
+        let old_icons = std::mem::take(&mut st.motion.icons);
         drop(st);
         // A page on its way goes on from where it started, only its goal is a new picture.
-        let before = fade.take().filter(|f| animated && !scrolls && opened.is_none() && f.slide.is_some());
+        let before = fade.take().filter(|f| animated && opened.is_none() && f.slide.is_some());
         let (from, since) = match before {
             Some(old) => (old.from, Some((old.slide, old.since))),
             None => (if animated { canvas.snapshot() } else { Vec::new() }, None),
         };
-        let (panel, area) = render_window(maximized, canvas, fonts, scale);
+        let panel = render_window(maximized, canvas, fonts, scale);
         st = state.lock().ok()?;
-        let new_scroll = st.scroll as f32;
         let m = &mut st.motion;
         if animated {
             *fade = Fade::new(from, canvas.snapshot(), canvas.width);
@@ -283,41 +361,56 @@ pub fn next_picture(
                 (f.slide, f.rect) = (Some((panel, side * 14.0 * scale)), whole);
                 m.tab_line_from = Some(old_line).filter(|old| *old != m.tab_line && old.w > 0);
             } else {
-                if scrolls {
-                    f.scroll = Some((area, old_scroll, new_scroll));
-                    f.rect = f.rect.union(&area);
-                    m.thumb_from = Some(old_thumb).filter(|old| old.w > 0 && m.thumb.w > 0);
-                }
                 for new in &m.switches {
-                    if old_switches.iter().any(|old| old.rect == new.rect && old.on != new.on) && !scrolls {
+                    if old_switches.iter().any(|old| old.rect == new.rect && old.on != new.on) {
                         m.sliding.retain(|(place, _)| *place != new.rect);
                         m.sliding.push((new.rect, Instant::now()));
                     }
                 }
             }
         } else {
-            (m.tab_line_from, m.thumb_from) = (None, None);
+            m.tab_line_from = None;
         }
-        m.shown_scroll = new_scroll;
+        if animated {
+            for new in &m.icons {
+                let same = |cell: RectI, glyph: &str| cell == new.cell && glyph == new.glyph;
+                let Some(old) = old_icons.iter().find(|old| same(old.cell, old.glyph) && old.hovered != new.hovered) else {
+                    continue;
+                };
+                let mut motion = IconMotion::still(old);
+                if let Some(at) = m.lively.iter().position(|l| same(l.cell, l.glyph)) {
+                    let before = m.lively.swap_remove(at);
+                    (motion.from, motion.clicked) = (before.hover(), before.clicked);
+                }
+                motion.to = f32::from(u8::from(new.hovered));
+                m.lively.push(motion);
+            }
+        } else {
+            m.lively.clear();
+        }
     }
 
     let m = &mut st.motion;
     let mut moving = None;
     let mut also = |r: RectI| moving = Some(moving.map_or(r, |m: RectI| m.union(&r)));
     let mut page_moves = false;
+    if m.glide.is_some() {
+        if fade.take().is_some() {
+            // Cut short: the picture has to be the finished one.
+            drop(st);
+            render_window(maximized, canvas, fonts, scale);
+            st = state.lock().ok()?;
+        }
+        page_moves = true;
+        if let Some(part) = scroll_on(&mut st, canvas, strip, fonts, scale) {
+            also(part);
+        }
+    }
+    let m = &mut st.motion;
     if let Some(f) = fade {
         let t = progress(f.since, if f.slide.is_some() { PAGE_TIME } else { SHORT_TIME });
         canvas.draw_fade(f, t);
         let between = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
-        if let Some((_, start, end)) = f.scroll {
-            m.shown_scroll = start + (end - start) * t;
-        }
-        if let Some(from) = m.thumb_from {
-            let to = m.thumb;
-            canvas.fill_rect(from.union(&to), PANEL);
-            let thumb = RectI::new(to.x, between(from.y, to.y), to.w, between(from.h, to.h));
-            canvas.fill_round_rect(thumb, thumb.w / 2, THUMB);
-        }
         if let Some(from) = m.tab_line_from {
             let to = m.tab_line;
             canvas.fill_rect(from, BG);
@@ -327,14 +420,35 @@ pub fn next_picture(
         }
         if t < 1.0 {
             // The emblem moves along with the page.
-            page_moves = f.slide.is_some() || f.scroll.is_some();
+            page_moves = f.slide.is_some();
             also(f.rect);
         } else {
-            (m.tab_line_from, m.thumb_from) = (None, None);
+            m.tab_line_from = None;
             *fade = None;
         }
     }
-    for (place, since) in &m.sliding {
+    let shots = &m.icons;
+    m.lively.retain(|motion| {
+        let Some(shot) = shots.iter().find(|s| s.cell == motion.cell && s.glyph == motion.glyph) else {
+            return false;
+        };
+        let moves = motion.since.elapsed() < HOVER_TIME || motion.clicked.is_some_and(|at| at.elapsed() < CLICK_TIME);
+        if shot.on_page && page_moves {
+            return moves;
+        }
+        let color_at = progress(motion.since, SHORT_TIME);
+        let click = motion.clicked.map_or(0.0, |at| settle(at, CLICK_TIME));
+        canvas.set_clip(shot.clip);
+        canvas.fill_rect(shot.cell, mix(motion.under, shot.under, color_at));
+        let pose = pose(shot.glyph, motion.hover(), if click < 1.0 { click } else { 0.0 }, scale);
+        canvas.draw_icon(shot.cell, fonts, shot.glyph, shot.small, pose, mix(motion.color, shot.color, color_at));
+        canvas.set_clip(None);
+        if moves {
+            also(shot.cell);
+        }
+        moves
+    });
+    for (place, since) in m.sliding.iter().filter(|_| !page_moves) {
         if let Some(shot) = m.switches.iter().find(|shot| shot.rect == *place) {
             let t = progress(*since, SHORT_TIME);
             canvas.set_clip(shot.clip);
@@ -359,8 +473,100 @@ pub fn next_picture(
     moving
 }
 
-/// Draws the whole window at rest; returns the part that belongs to the page and the one that scrolls.
-pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &FontBank, scale: f32) -> (RectI, RectI) {
+/// Moves the scrolling page on and draws it. Returns what will change next, or `None` while the
+/// scroll bar is held still.
+fn scroll_on(
+    st: &mut GuiRuntimeState,
+    canvas: &mut OffscreenCanvas,
+    strip: &mut Option<Strip>,
+    fonts: &FontBank,
+    scale: f32,
+) -> Option<RectI> {
+    let (area, max) = (st.motion.area, st.max_scroll as f32);
+    let mut glide = st.motion.glide?;
+    glide.target = glide.target.clamp(0.0, max);
+    let held = st.motion.drag.is_some();
+    if held && st.motion.follow {
+        (glide.position, glide.speed) = (glide.target, 0.0);
+    }
+    // Over long distances the middle is left out: nobody could read it anyway.
+    let most = (3000.0 * scale).max(area.h as f32);
+    glide.position = glide.position.clamp(glide.target - most, glide.target + most).clamp(0.0, max);
+    let (low, high) = (glide.position.min(glide.target), glide.position.max(glide.target));
+    let covers = |s: &Strip| s.area == area && low >= s.from as f32 && high <= (s.from + s.rows - area.h) as f32;
+    if !strip.as_ref().is_some_and(covers) {
+        let from = (low as i32 - area.h).max(0);
+        let to = (high.ceil() as i32 + area.h).min(st.max_scroll);
+        *strip = render_strip(canvas, st.view, fonts, scale, from, (to - from).max(1));
+        glide.at = Instant::now();
+    }
+    // A pause, such as for drawing the strip, must not become a jump.
+    glide.step(glide.at.elapsed().as_secs_f32().min(0.025));
+    glide.at = Instant::now();
+    st.scroll = glide.position.round() as i32;
+    canvas.draw_strip(strip.as_ref()?, glide.position);
+    let bar = scroll_bar(&st.motion, scale);
+    canvas.fill_rect(bar, PANEL);
+    draw_thumb(canvas, &st.motion, glide.position, scale);
+
+    let arrived = glide.position == glide.target;
+    st.motion.glide = Some(glide);
+    if arrived && held {
+        return None;
+    }
+    if arrived {
+        st.motion.glide = None;
+        // Once more in full, with what is under the mouse now.
+        STALE.store(true, Ordering::Relaxed);
+    }
+    Some(area.union(&bar))
+}
+
+/// Draws the scrolling part of the page alone, from scroll position `from` on and `extra` longer
+/// than it is on the window.
+fn render_strip(window: &OffscreenCanvas, view: View, fonts: &FontBank, scale: f32, from: i32, extra: i32) -> Option<Strip> {
+    let ctx = GUI_CTX.get()?;
+    let (w, h) = (window.width, window.height);
+    let mut canvas = unsafe { OffscreenCanvas::new(window.mem_dc, w, h + extra)? };
+    canvas.fill_rect(RectI::new(0, 0, w, h + extra), PANEL);
+    let mut ui = Ui::new(&mut canvas, fonts, scale, (-1, -1));
+    ui.extra = extra;
+    let (_, inner) = layout(&ui, w, h);
+    let (area, _) = page(&mut ui, ctx, view, inner, from);
+    ui.set_clip(None);
+    let all = canvas.snapshot();
+    let mut pixels = Vec::with_capacity((area.w * area.h) as usize);
+    for y in area.y..area.y + area.h {
+        let at = (y * w + area.x) as usize;
+        pixels.extend_from_slice(&all[at..at + area.w as usize]);
+    }
+    Some(Strip { pixels, area: RectI::new(area.x, area.y, area.w, area.h - extra), from, rows: area.h })
+}
+
+/// The panel that holds the page, and the part of it that is written on.
+fn layout(ui: &Ui, w: i32, h: i32) -> (RectI, RectI) {
+    let m = ui.s(12);
+    let top = ui.s(88);
+    let panel = RectI::new(m, top, w - m * 2, h - top - ui.s(44));
+    let pad = ui.s(20);
+    (panel, RectI::new(panel.x + pad, panel.y + ui.s(16), panel.w - pad * 2, panel.h - ui.s(28)))
+}
+
+fn page(ui: &mut Ui, ctx: &Arc<AppContext>, view: View, inner: RectI, scroll: i32) -> (RectI, i32) {
+    match view {
+        View::Welcome => welcome(ui, ctx, inner, scroll),
+        View::Overview => overview(ui, ctx, inner, scroll),
+        View::Apps => apps(ui, ctx, inner, scroll),
+        View::Traps => traps(ui, ctx, inner, scroll),
+        View::Journal => journal(ui, ctx, inner, scroll),
+        View::General => general(ui, ctx, inner, scroll),
+        View::Trusted => trusted(ui, ctx, inner, scroll),
+        View::Checks => checks(ui, inner, scroll),
+    }
+}
+
+/// Draws the whole window at rest; returns the part that belongs to the page.
+pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &FontBank, scale: f32) -> RectI {
     let (Some(ctx), Some(st_lock)) = (GUI_CTX.get(), GUI_STATE.get()) else {
         return Default::default();
     };
@@ -372,52 +578,24 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
         (st.view, (st.mouse_x, st.mouse_y), st.scroll, flash)
     };
     let (w, h) = (canvas.width, canvas.height);
-    let mut ui = Ui {
-        c: canvas,
-        f: fonts,
-        scale,
-        mouse,
-        clip: None,
-        hits: Vec::with_capacity(64),
-        rows: Vec::new(),
-        switches: Vec::new(),
-        tab_line: RectI::default(),
-        wave_place: None,
-    };
+    let mut ui = Ui::new(canvas, fonts, scale, mouse);
     ui.set_clip(None);
     ui.c.fill_rect(RectI::new(0, 0, w, h), BG);
 
     title_bar(&mut ui, w, maximized);
     tabs(&mut ui, view);
 
-    let m = ui.s(12);
-    let top = ui.s(88);
-    let panel = RectI::new(m, top, w - m * 2, h - top - ui.s(44));
+    let (panel, inner) = layout(&ui, w, h);
     ui.card(panel, PANEL, LINE);
-    let pad = ui.s(20);
-    let inner = RectI::new(panel.x + pad, panel.y + ui.s(16), panel.w - pad * 2, panel.h - ui.s(28));
-
-    let (area, content_h) = match view {
-        View::Welcome => welcome(&mut ui, ctx, inner, scroll),
-        View::Overview => overview(&mut ui, ctx, inner, scroll),
-        View::Apps => apps(&mut ui, ctx, inner, scroll),
-        View::Traps => traps(&mut ui, ctx, inner, scroll),
-        View::Journal => journal(&mut ui, ctx, inner, scroll),
-        View::General => general(&mut ui, ctx, inner, scroll),
-        View::Trusted => trusted(&mut ui, ctx, inner, scroll),
-        View::Checks => checks(&mut ui, inner, scroll),
-    };
+    let (area, content_h) = page(&mut ui, ctx, view, inner, scroll);
     ui.set_clip(None);
 
     let max_scroll = (content_h - area.h).max(0);
-    let mut thumb = RectI::default();
-    if max_scroll > 0 {
-        let bar_h = (area.h * area.h / content_h).max(ui.s(28));
-        let y = area.y + (area.h - bar_h) * scroll.min(max_scroll) / max_scroll;
-        let bar = RectI::new(area.x + area.w + ui.s(7), y, ui.s(4), bar_h);
-        let radius = ui.s(2);
-        ui.c.fill_round_rect(bar, radius, THUMB);
-        thumb = bar;
+    if let Ok(mut st) = st_lock.lock() {
+        (st.motion.area, st.motion.content_h) = (area, content_h);
+        if max_scroll > 0 {
+            draw_thumb(ui.c, &st.motion, scroll as f32, scale);
+        }
     }
 
     let line = ui.line();
@@ -430,7 +608,7 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
 
     ui.c.is_drawn = true;
     let (hits, rows) = (ui.hits, ui.rows);
-    let (switches, tab_line, wave_place) = (ui.switches, ui.tab_line, ui.wave_place);
+    let (switches, tab_line, wave_place, icons) = (ui.switches, ui.tab_line, ui.wave_place, ui.icons);
     if let Ok(mut st) = st_lock.lock() {
         st.hit_regions = hits;
         st.incident_rows = rows;
@@ -439,9 +617,9 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
         st.motion.tab_line = tab_line;
         st.motion.wave_place = wave_place;
         st.scroll = st.scroll.min(max_scroll);
-        st.motion.thumb = thumb;
+        st.motion.icons = icons;
     }
-    (inside, area)
+    inside
 }
 
 /// The emblem in the middle of `place`, with a wave going out from it.
@@ -476,7 +654,7 @@ fn title_bar(ui: &mut Ui, w: i32, maximized: bool) {
         if hov {
             ui.c.fill_rect(r, if i == 0 { 0xC42B1C } else { CONTROL });
         }
-        ui.centered(glyph, r, ui.f.icon_small, TEXT);
+        ui.live_icon(r, r, glyph, true, TEXT, hov);
         ui.hit(r, action);
     }
 }
@@ -502,7 +680,7 @@ fn tabs(ui: &mut Ui, view: View) {
             ui.c.fill_round_rect(r, radius, 0x2D2D2D);
         }
         let color = if active { TEXT } else { TEXT_MID };
-        ui.centered(icon, RectI::new(r.x + ui.s(8), r.y, ui.s(24), r.h), ui.f.icon, color);
+        ui.live_icon(r, RectI::new(r.x + ui.s(8), r.y, ui.s(24), r.h), icon, false, color, hov);
         ui.text(label, RectI::new(r.x + ui.s(38), r.y, tw + ui.s(4), r.h), ui.f.body, color);
         if active {
             let bar = RectI::new(r.x + ui.s(10), r.y + r.h - ui.s(1), r.w - ui.s(20), ui.s(3));
@@ -559,7 +737,7 @@ fn toast(ui: &mut Ui, panel: RectI, msg: &str) {
 /// Area below the page title; everything drawn in it scrolls and is clipped.
 fn scroll_area(ui: &mut Ui, inner: RectI, head: i32) -> RectI {
     let head = ui.s(head);
-    let area = RectI::new(inner.x, inner.y + head, inner.w, inner.h - head);
+    let area = RectI::new(inner.x, inner.y + head, inner.w, inner.h - head + ui.extra);
     ui.set_clip(Some(area));
     area
 }
@@ -967,15 +1145,20 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
     }
     ui.set_clip(None);
 
-    if let Some(rec) = active {
+    if let Some(rec) = active.filter(|_| ui.extra == 0) {
         let r = RectI::new(inner.x, inner.y + inner.h - details_h, inner.w, details_h);
         ui.card(r, CARD, LINE);
         let (x, w) = (r.x + ui.s(16), r.w - ui.s(32));
         let del = RectI::new(r.x + r.w - ui.s(44), r.y + ui.s(8), ui.s(32), ui.s(32));
         ui.icon_button(del, I_DELETE, UiAction::DeleteSingleIncident(rec.id));
-        let head = format!("{}, PID {}", rec.process_name, rec.pid);
+        let mut head = format!("{}, PID {}", rec.process_name, rec.pid);
+        if !rec.related.is_empty() {
+            let mut names: Vec<&str> = rec.related.iter().map(|p| p.name.as_str()).collect();
+            names.dedup();
+            head += &format!(" и вместе с ней: {}", names.join(", "));
+        }
         ui.text(&head, RectI::new(x, r.y + ui.s(12), w - ui.s(40), ui.s(22)), ui.f.strong, TEXT);
-        for (i, (label, value)) in [("Программа", &rec.process_path), ("Открыла файл", &rec.target_path)]
+        for (i, (label, value)) in [("Программа", &rec.process_path), (if rec.detector.starts_with("Browser") { "Браузер" } else { "Открыла файл" }, &rec.target_path)]
             .into_iter()
             .enumerate()
         {
@@ -1145,6 +1328,15 @@ fn checks(ui: &mut Ui, inner: RectI, scroll: i32) -> (RectI, i32) {
     (area, y - start)
 }
 
+/// When each picture was begun, how long it took, and whether another one follows at once.
+#[cfg(test)]
+static FRAMES: Mutex<Vec<(Instant, Duration, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn note_frame(begun: Instant, goes_on: bool) {
+    FRAMES.lock().unwrap().push((begun, begun.elapsed(), goes_on));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,6 +1410,7 @@ mod tests {
                 category: "Защита сессии Telegram".into(),
                 detector: "Restart Manager".into(),
                 process_started: 0,
+                related: Vec::new(),
                 status,
             });
         }
@@ -1230,6 +1423,10 @@ mod tests {
     #[ignore = "opens a window; close it with WM_CLOSE, wparam 999"]
     fn preview_window() {
         create_and_run_gui(preview_context().1, false).unwrap();
+        let frames = FRAMES.lock().unwrap();
+        for two in frames.windows(2).filter(|two| two[0].2) {
+            println!("frame {:.2} {:.2}", (two[1].0 - two[0].0).as_secs_f64() * 1e3, two[1].1.as_secs_f64() * 1e3);
+        }
     }
 
     /// Draws every page into `%VIGIL_PREVIEW_DIR%\*.bmp`, without a window.
@@ -1268,9 +1465,9 @@ mod tests {
                 // The first pass finds the scroll limit, the second one uses it.
                 render_window(false, &mut canvas, &fonts, scale);
                 render_window(false, &mut canvas, &fonts, scale);
-                let mut fade = None;
+                let (mut fade, mut strip) = (None, None);
                 let state = || GUI_STATE.get().unwrap().lock().unwrap();
-                let mut next = |canvas: &mut OffscreenCanvas| next_picture(false, canvas, &mut fade, &fonts, scale);
+                let mut next = |canvas: &mut OffscreenCanvas| next_picture(false, canvas, &mut fade, &mut strip, &fonts, scale);
                 match name {
                     "overview-wave" => {
                         let start = Instant::now();
@@ -1355,20 +1552,55 @@ mod tests {
             (1..40).for_each(|i| canvas.draw_fade(&fade, i as f32 / 40.0));
         }
 
-        // Scrolled by whole lines nothing is mixed: line 5 goes up to line 1 by way of line 3.
-        let at = |y: usize| {
-            let mut picture = from.clone();
-            picture[y * 60 + 20..y * 60 + 27].fill(0xFF00_0000 | TEXT);
-            picture
-        };
-        let mut fade = Fade::new(at(5), at(1), 60).unwrap();
-        fade.scroll = Some((RectI::new(0, 0, 60, 20), 10.0, 14.0));
-        fade.rect = RectI::new(0, 0, 60, 20);
-        for (t, y) in [(0.0, 5), (0.5, 3), (1.0, 1)] {
-            canvas.draw_fade(&fade, t);
-            assert!(canvas.snapshot() == at(y), "{t}");
+    }
+
+    #[test]
+    fn the_scroll_bar_follows_the_mouse() {
+        let mut st = GuiRuntimeState::new();
+        (st.motion.area, st.motion.content_h, st.max_scroll) = (RectI::new(20, 100, 800, 400), 1000, 600);
+        let handle = thumb(&st.motion, 0.0, 1.0);
+        assert_eq!((handle.y, handle.h), (100, 160));
+        (st.mouse_x, st.mouse_y) = (828, 130);
+        assert!(st.at_scroll_bar(1.0));
+        let held = st.mouse_y - handle.y;
+        assert_eq!(st.dragged_to(held, 1.0), 0.0);
+        for y in [150, 200, 270, 370] {
+            st.mouse_y = y;
+            let to = st.dragged_to(held, 1.0);
+            assert_eq!(thumb(&st.motion, to, 1.0).y, y - held);
         }
-        fade.scroll = Some((RectI::new(0, 3, 60, 9), 0.0, 500.0));
-        (0..40).for_each(|i| canvas.draw_fade(&fade, i as f32 / 40.0));
+        assert_eq!(st.dragged_to(held, 1.0), 600.0);
+        st.mouse_y = 5000;
+        let beyond = st.dragged_to(held, 1.0);
+        st.scroll_to(beyond);
+        assert_eq!(st.scroll_goal(), 600.0);
+        st.max_scroll = 0;
+        assert!(!st.at_scroll_bar(1.0));
+    }
+
+    #[test]
+    fn a_page_glides_without_jumps() {
+        let mut glide = Glide { position: 0.0, speed: 0.0, target: 300.0, at: Instant::now() };
+        let (mut before, mut step) = (0.0, 0.0f32);
+        for i in 0..200 {
+            if i == 10 {
+                glide.target = 600.0;
+            }
+            glide.step(1.0 / 144.0);
+            let now = glide.position - before;
+            assert!(now >= 0.0 && (now - step).abs() < 25.0, "{i}: {step} then {now}");
+            (before, step) = (glide.position, now);
+        }
+        assert_eq!((glide.position, glide.speed), (600.0, 0.0));
+
+        // Line 1 of the strip is line 11 of the page.
+        let pixels = (0..12u32).flat_map(|y| [0xFF00_0000 | y * 16; 5]).collect();
+        let strip = Strip { pixels, area: RectI::new(2, 1, 5, 6), from: 10, rows: 12 };
+        let mut canvas = unsafe { OffscreenCanvas::new(std::ptr::null_mut(), 9, 9).unwrap() };
+        for (position, first) in [(10.0, 0), (13.0, 48), (13.5, 56), (16.0, 96), (99.0, 96), (0.0, 0)] {
+            canvas.draw_strip(&strip, position);
+            assert_eq!(canvas.pixel(2, 1), first, "{position}");
+            assert_eq!(canvas.pixel(6, 6), first + 80);
+        }
     }
 }

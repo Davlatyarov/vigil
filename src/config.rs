@@ -183,7 +183,7 @@ impl GuardConfig {
     /// - Steam (`config` session & inventory tokens)
     /// - Crypto Wallets (Exodus, Electrum, Atomic Wallet, Ledger Live)
     /// - Password/FTP tools & Keys (Bitwarden, FileZilla, `.ssh`)
-    /// - Browsers (Chrome, Yandex Browser, Brave, Opera GX, Opera)
+    /// - Browsers (Chrome, Yandex Browser, Brave, Opera GX, Opera, Edge, Firefox)
     /// Returns the number of newly added rules.
     pub fn scan_and_sync_installed_apps(&mut self) -> usize {
         let mut added_count = 0;
@@ -547,7 +547,26 @@ impl GuardConfig {
             ),
         ];
 
-        for (title, data_dir, allowed, publisher) in browser_candidates {
+        let firefox = (
+            "Mozilla Firefox — Пароли и Куки",
+            appdata_p.join(r"Mozilla\Firefox\Profiles"),
+            vec![
+                "c:\\program files\\mozilla firefox\\".to_string(),
+                "c:\\program files (x86)\\mozilla firefox\\".to_string(),
+            ],
+            None,
+        );
+        let edge = (
+            "Microsoft Edge — Пароли и Куки",
+            local_p.join(r"Microsoft\Edge\User Data"),
+            ["edge", "edgecore", "edgewebview", "edgeupdate"]
+                .iter()
+                .map(|part| format!("c:\\program files (x86)\\microsoft\\{part}\\"))
+                .chain(["c:\\program files\\microsoft\\edge\\".to_string()])
+                .collect(),
+            None,
+        );
+        for (title, data_dir, allowed, publisher) in browser_candidates.into_iter().chain([edge, firefox]) {
             if !data_dir.exists() {
                 continue;
             }
@@ -862,6 +881,14 @@ impl GuardConfig {
             .any(|entry| self.accepts(entry, exe_path_lower))
     }
 
+    /// The profiles of the guarded browser that this program belongs to.
+    pub fn data_of_browser(&self, exe_path_lower: &str) -> Option<&Path> {
+        let mut rules = self.protected_apps.iter().filter(|rule| rule.enabled && rule.is_browser());
+        rules
+            .find(|rule| rule.allowed_executables.iter().any(|entry| self.accepts(entry, exe_path_lower)))
+            .map(|rule| rule.directory.as_path())
+    }
+
     pub fn is_process_allowed(&self, exe_path_lower: &str, accessed_path: &Path) -> bool {
         self.is_globally_trusted(exe_path_lower)
             || self
@@ -1047,7 +1074,7 @@ fn is_cloud_program(exe_path_lower: &str) -> bool {
 }
 
 /// Folders in which only administrators can put programs.
-fn is_admin_only(path_lower: &str) -> bool {
+pub fn is_admin_only(path_lower: &str) -> bool {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
     let dirs = DIRS.get_or_init(|| {
         let var = |name: &str, default: &str| {

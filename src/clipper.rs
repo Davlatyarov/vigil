@@ -461,6 +461,7 @@ fn record_and_neutralize_clipper(
         category: category.clone(),
         detector: "AntiClipperWM".to_string(),
         process_started: started,
+        related: Vec::new(),
         status,
     };
 
