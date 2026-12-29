@@ -2,7 +2,7 @@
 //! Pages only read state and register clickable areas; the actions live in `gui.rs`.
 
 use super::*;
-use crate::canvas::{FontBank, OffscreenCanvas, TextAlign};
+use crate::canvas::{mix, Fade, FontBank, OffscreenCanvas, TextAlign};
 use crate::setup::{is_installed_copy, VERSION};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 
@@ -18,6 +18,7 @@ const SELECTED: u32 = 0x22333D;
 const ACCENT: u32 = 0x4DBFFE;
 const ACCENT_HOVER: u32 = 0x7ACFFF;
 const ON_ACCENT: u32 = 0x04202F;
+const THUMB: u32 = 0x5A5A5A;
 const TEXT: u32 = 0xF3F3F3;
 const TEXT_MID: u32 = 0xB6B9BF;
 const TEXT_DIM: u32 = 0x92969D;
@@ -53,6 +54,9 @@ struct Ui<'a> {
     clip: Option<RectI>,
     hits: Vec<HitRegion>,
     rows: Vec<IncidentRowHit>,
+    switches: Vec<SwitchShot>,
+    tab_line: RectI,
+    wave_place: Option<RectI>,
 }
 
 impl Ui<'_> {
@@ -138,17 +142,9 @@ impl Ui<'_> {
     fn switch(&mut self, right: i32, mid_y: i32, on: bool, hov: bool) -> RectI {
         let (w, h) = (self.s(40), self.s(20));
         let r = RectI::new(right - w, mid_y - h / 2, w, h);
-        let knob = self.s(if hov { 14 } else { 12 });
-        let pad = (h - knob) / 2;
-        let line = self.line();
-        if on {
-            self.c.fill_round_rect(r, h / 2, if hov { ACCENT_HOVER } else { ACCENT });
-        } else {
-            self.c.draw_box(r, h / 2, line, if hov { CARD_HOVER } else { PANEL }, TEXT_DIM);
-        }
-        let x = if on { r.x + w - pad - knob } else { r.x + pad };
-        let knob_r = RectI::new(x, r.y + pad, knob, knob);
-        self.c.fill_round_rect(knob_r, knob / 2, if on { ON_ACCENT } else { TEXT_MID });
+        let shot = SwitchShot { rect: r, clip: self.clip, on, hovered: hov };
+        draw_switch(self.c, &shot, if on { 1.0 } else { 0.0 }, self.scale);
+        self.switches.push(shot);
         r
     }
 
@@ -213,6 +209,19 @@ impl Ui<'_> {
     }
 }
 
+/// `at` is 0 when off, 1 when on, and between them while the knob is on its way.
+fn draw_switch(canvas: &mut OffscreenCanvas, shot: &SwitchShot, at: f32, scale: f32) {
+    let s = |v: i32| (v as f32 * scale).round() as i32;
+    let (r, hov) = (shot.rect, shot.hovered);
+    let knob = s(if hov { 14 } else { 12 });
+    let pad = (r.h - knob) / 2;
+    let accent = if hov { ACCENT_HOVER } else { ACCENT };
+    let fill = mix(if hov { CARD_HOVER } else { PANEL }, accent, at);
+    canvas.draw_box(r, r.h / 2, s(1).max(1), fill, mix(TEXT_DIM, accent, at));
+    let x = r.x + pad + ((r.w - pad * 2 - knob) as f32 * at).round() as i32;
+    canvas.fill_round_rect(RectI::new(x, r.y + pad, knob, knob), knob / 2, mix(TEXT_MID, ON_ACCENT, at));
+}
+
 fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
     let word = match (n % 10, n % 100) {
         (_, 11..=14) => many,
@@ -233,13 +242,131 @@ fn status_color(status: &IncidentStatus) -> u32 {
     }
 }
 
-pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &FontBank, scale: f32) {
+/// Draws what the window shows now. Returns the part that has to be drawn again for the next
+/// picture, or `None` when everything has come to rest.
+pub fn next_picture(
+    maximized: bool,
+    canvas: &mut OffscreenCanvas,
+    fade: &mut Option<Fade>,
+    fonts: &FontBank,
+    scale: f32,
+) -> Option<RectI> {
+    let whole = RectI::new(0, 0, canvas.width, canvas.height);
+    let state = GUI_STATE.get()?;
+    let mut st = state.lock().ok()?;
+    if STALE.swap(false, Ordering::Relaxed) || !canvas.is_drawn {
+        let animated = canvas.is_drawn && animations_on();
+        let opened = st.motion.opened.take();
+        let (old_switches, old_line) = (std::mem::take(&mut st.motion.switches), st.motion.tab_line);
+        let (old_scroll, old_thumb) = (st.motion.shown_scroll, st.motion.thumb);
+        let scrolls = opened.is_none() && old_scroll != st.scroll as f32;
+        drop(st);
+        // A page on its way goes on from where it started, only its goal is a new picture.
+        let before = fade.take().filter(|f| animated && !scrolls && opened.is_none() && f.slide.is_some());
+        let (from, since) = match before {
+            Some(old) => (old.from, Some((old.slide, old.since))),
+            None => (if animated { canvas.snapshot() } else { Vec::new() }, None),
+        };
+        let (panel, area) = render_window(maximized, canvas, fonts, scale);
+        st = state.lock().ok()?;
+        let new_scroll = st.scroll as f32;
+        let m = &mut st.motion;
+        if animated {
+            *fade = Fade::new(from, canvas.snapshot(), canvas.width);
+        } else {
+            m.sliding.clear();
+        }
+        if let Some(f) = fade {
+            if let Some((slide, since)) = since {
+                (f.slide, f.since, f.rect) = (slide, since, whole);
+            } else if let Some(side) = opened {
+                (f.slide, f.rect) = (Some((panel, side * 14.0 * scale)), whole);
+                m.tab_line_from = Some(old_line).filter(|old| *old != m.tab_line && old.w > 0);
+            } else {
+                if scrolls {
+                    f.scroll = Some((area, old_scroll, new_scroll));
+                    f.rect = f.rect.union(&area);
+                    m.thumb_from = Some(old_thumb).filter(|old| old.w > 0 && m.thumb.w > 0);
+                }
+                for new in &m.switches {
+                    if old_switches.iter().any(|old| old.rect == new.rect && old.on != new.on) && !scrolls {
+                        m.sliding.retain(|(place, _)| *place != new.rect);
+                        m.sliding.push((new.rect, Instant::now()));
+                    }
+                }
+            }
+        } else {
+            (m.tab_line_from, m.thumb_from) = (None, None);
+        }
+        m.shown_scroll = new_scroll;
+    }
+
+    let m = &mut st.motion;
+    let mut moving = None;
+    let mut also = |r: RectI| moving = Some(moving.map_or(r, |m: RectI| m.union(&r)));
+    let mut page_moves = false;
+    if let Some(f) = fade {
+        let t = progress(f.since, if f.slide.is_some() { PAGE_TIME } else { SHORT_TIME });
+        canvas.draw_fade(f, t);
+        let between = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+        if let Some((_, start, end)) = f.scroll {
+            m.shown_scroll = start + (end - start) * t;
+        }
+        if let Some(from) = m.thumb_from {
+            let to = m.thumb;
+            canvas.fill_rect(from.union(&to), PANEL);
+            let thumb = RectI::new(to.x, between(from.y, to.y), to.w, between(from.h, to.h));
+            canvas.fill_round_rect(thumb, thumb.w / 2, THUMB);
+        }
+        if let Some(from) = m.tab_line_from {
+            let to = m.tab_line;
+            canvas.fill_rect(from, BG);
+            canvas.fill_rect(to, BG);
+            let line = RectI::new(between(from.x, to.x), to.y, between(from.w, to.w), to.h);
+            canvas.fill_round_rect(line, line.h / 2, ACCENT);
+        }
+        if t < 1.0 {
+            // The emblem moves along with the page.
+            page_moves = f.slide.is_some() || f.scroll.is_some();
+            also(f.rect);
+        } else {
+            (m.tab_line_from, m.thumb_from) = (None, None);
+            *fade = None;
+        }
+    }
+    for (place, since) in &m.sliding {
+        if let Some(shot) = m.switches.iter().find(|shot| shot.rect == *place) {
+            let t = progress(*since, SHORT_TIME);
+            canvas.set_clip(shot.clip);
+            canvas.fill_rect(shot.rect, if shot.hovered { CARD_HOVER } else { CARD });
+            draw_switch(canvas, shot, if shot.on { t } else { 1.0 - t }, scale);
+            canvas.set_clip(None);
+            if t < 1.0 {
+                also(shot.rect);
+            }
+        }
+    }
+    m.sliding.retain(|(_, since)| since.elapsed() < SHORT_TIME + SHORT_TIME);
+    if let (Some(place), Some(since), false) = (m.wave_place, m.wave_since, page_moves) {
+        canvas.set_clip(Some(place));
+        canvas.fill_rect(place, CARD);
+        emblem(canvas, place, scale, Some(since));
+        canvas.set_clip(None);
+        if since.elapsed() < WAVE_TIME {
+            also(place);
+        }
+    }
+    moving
+}
+
+/// Draws the whole window at rest; returns the part that belongs to the page and the one that scrolls.
+pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &FontBank, scale: f32) -> (RectI, RectI) {
     let (Some(ctx), Some(st_lock)) = (GUI_CTX.get(), GUI_STATE.get()) else {
-        return;
+        return Default::default();
     };
     let (view, mouse, scroll, flash) = {
         let Ok(st) = st_lock.lock() else {
-            return;
+            return Default::default();
         };
         let flash = st.flash.as_ref().map(|(text, _)| text.clone());
         (st.view, (st.mouse_x, st.mouse_y), st.scroll, flash)
@@ -253,6 +380,9 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
         clip: None,
         hits: Vec::with_capacity(64),
         rows: Vec::new(),
+        switches: Vec::new(),
+        tab_line: RectI::default(),
+        wave_place: None,
     };
     ui.set_clip(None);
     ui.c.fill_rect(RectI::new(0, 0, w, h), BG);
@@ -280,26 +410,49 @@ pub fn render_window(maximized: bool, canvas: &mut OffscreenCanvas, fonts: &Font
     ui.set_clip(None);
 
     let max_scroll = (content_h - area.h).max(0);
+    let mut thumb = RectI::default();
     if max_scroll > 0 {
         let bar_h = (area.h * area.h / content_h).max(ui.s(28));
         let y = area.y + (area.h - bar_h) * scroll.min(max_scroll) / max_scroll;
         let bar = RectI::new(area.x + area.w + ui.s(7), y, ui.s(4), bar_h);
         let radius = ui.s(2);
-        ui.c.fill_round_rect(bar, radius, 0x5A5A5A);
+        ui.c.fill_round_rect(bar, radius, THUMB);
+        thumb = bar;
     }
+
+    let line = ui.line();
+    let inside = RectI::new(panel.x + line, panel.y + ui.s(8), panel.w - line * 2, panel.h - ui.s(16));
 
     status_bar(&mut ui, ctx, w, h);
     if let Some(msg) = flash {
         toast(&mut ui, panel, &msg);
     }
 
+    ui.c.is_drawn = true;
     let (hits, rows) = (ui.hits, ui.rows);
+    let (switches, tab_line, wave_place) = (ui.switches, ui.tab_line, ui.wave_place);
     if let Ok(mut st) = st_lock.lock() {
         st.hit_regions = hits;
         st.incident_rows = rows;
         st.max_scroll = max_scroll;
+        st.motion.switches = switches;
+        st.motion.tab_line = tab_line;
+        st.motion.wave_place = wave_place;
         st.scroll = st.scroll.min(max_scroll);
+        st.motion.thumb = thumb;
     }
+    (inside, area)
+}
+
+/// The emblem in the middle of `place`, with a wave going out from it.
+fn emblem(canvas: &mut OffscreenCanvas, place: RectI, scale: f32, wave_since: Option<Instant>) {
+    let s = |v: f32| v * scale;
+    if let Some(since) = wave_since.filter(|at| at.elapsed() < WAVE_TIME) {
+        let t = 1.0 - (1.0 - since.elapsed().as_secs_f32() / WAVE_TIME.as_secs_f32()).max(0.0).powi(3);
+        canvas.draw_ring(place, s(24.0 + 15.0 * t), s(2.0), ACCENT, (1.0 - t) * 0.7);
+    }
+    let size = s(52.0).round() as i32;
+    canvas.draw_logo(place.x + (place.w - size) / 2, place.y + (place.h - size) / 2, size);
 }
 
 fn title_bar(ui: &mut Ui, w: i32, maximized: bool) {
@@ -354,6 +507,7 @@ fn tabs(ui: &mut Ui, view: View) {
         if active {
             let bar = RectI::new(r.x + ui.s(10), r.y + r.h - ui.s(1), r.w - ui.s(20), ui.s(3));
             ui.c.fill_round_rect(bar, bar.h / 2, ACCENT);
+            ui.tab_line = bar;
         }
         ui.hit(r, UiAction::SwitchView(target));
         x += r.w + ui.s(4);
@@ -470,9 +624,9 @@ fn welcome(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
 
 fn overview(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (RectI, i32) {
     let cfg = ctx.config.read().unwrap().clone();
-    let (decoys, protected) = {
+    let (decoys, protected, changed) = {
         let t = ctx.targets.read().unwrap();
-        (t.canary_files.len(), t.protected_groups.len() + t.browser_groups.len())
+        (t.canary_files.len(), t.protected_groups.len() + t.browser_groups.len(), t.changed_decoys.clone())
     };
     let records = ctx.incidents.lock().map(|g| g.records.clone()).unwrap_or_default();
     let area = scroll_area(ui, inner, 0);
@@ -484,7 +638,15 @@ fn overview(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (R
     ui.card(hero, CARD, LINE);
     let logo = ui.s(52);
     let (lx, ly) = (hero.x + ui.s(18), hero.y + (hero.h - logo) / 2);
-    ui.c.draw_logo(lx, ly, logo);
+    let margin = ui.s(14);
+    let place = RectI::new(lx - margin, ly - margin, logo + margin * 2, logo + margin * 2);
+    if cfg.protection_enabled {
+        // Partly scrolled away it stays still.
+        ui.wave_place = Some(place).filter(|p| ui.visible(*p) == *p);
+        emblem(ui.c, place, ui.scale, None);
+    } else {
+        ui.c.draw_logo(lx, ly, logo);
+    }
     let by = hero.y + (hero.h - ui.s(32)) / 2;
     let right = hero.x + hero.w - ui.s(18);
     let left = if cfg.protection_enabled {
@@ -508,6 +670,22 @@ fn overview(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (R
     ui.text(title, RectI::new(tx, hero.y + ui.s(16), left - tx, ui.s(32)), ui.f.number, TEXT);
     ui.text(&desc, RectI::new(tx, hero.y + ui.s(49), left - tx, ui.s(22)), ui.f.body, TEXT_MID);
     let mut y = hero.y + hero.h + gap;
+
+    if let Some(path) = changed.first() {
+        let r = RectI::new(area.x, y, area.w, ui.s(60));
+        ui.card(r, CARD, LINE);
+        ui.centered(I_WARNING, RectI::new(r.x + ui.s(18), r.y, ui.s(52), r.h), ui.f.icon, AMBER);
+        let by = r.y + (r.h - ui.s(32)) / 2;
+        let left = ui.button_right(right, by, "Это мой файл", Style::Normal, UiAction::ClaimDecoy(path.clone()));
+        let left = ui.button_right(left, by, "Вернуть ловушку", Style::Normal, UiAction::RestoreDecoy(path.clone()));
+        let title = match changed.len() {
+            1 => "Ловушку изменили. Это сделали вы?".to_string(),
+            n => format!("Изменены {}. Это сделали вы?", plural(n, "ловушка", "ловушки", "ловушек")),
+        };
+        let text_r = RectI::new(tx - ui.s(16), r.y, r.w, r.h);
+        ui.two_lines(text_r, left, &title, &path.display().to_string());
+        y += r.h + gap;
+    }
 
     if !ctx.is_elevated {
         let r = RectI::new(area.x, y, area.w, ui.s(60));
@@ -722,8 +900,8 @@ fn traps(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Rect
             UiAction::ToggleProgramDecoys,
         ),
         (
-            "Ловушка в «Документах»",
-            "Папка Wallet_Backups_Vault, исчезает при выключении",
+            "Ловушки в личных папках",
+            "Скрытые папки в «Документах», «Загрузках» и на рабочем столе",
             cfg.deploy_documents_baits,
             UiAction::ToggleDocumentsBaits,
         ),
@@ -1008,6 +1186,11 @@ mod tests {
         let targets = WatchedTargets {
             canary_files: vec![PathBuf::new(); 10],
             protected_groups: vec![Default::default(); 4],
+            changed_decoys: if std::env::var("VIGIL_PREVIEW_CHANGED").is_ok() {
+                vec![r"C:\Users\Example\Desktop\Crypto 2023\my passwords.txt".into(); 2]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         };
         let mut ctx = AppContext::new(dir.clone(), dir.join("config.toml"), cfg, targets);
@@ -1063,6 +1246,9 @@ mod tests {
             for (name, view, scroll) in [
                 ("welcome", View::Welcome, 0),
                 ("overview", View::Overview, 0),
+                ("overview-wave", View::Overview, 0),
+                ("general-moving", View::General, 0),
+                ("general-switch", View::General, 0),
                 ("apps", View::Apps, 0),
                 ("traps", View::Traps, 0),
                 ("traps-end", View::Traps, 10_000),
@@ -1075,12 +1261,59 @@ mod tests {
                     let mut st = GUI_STATE.get().unwrap().lock().unwrap();
                     st.view = view;
                     st.scroll = scroll;
+                    st.motion = Motion::default();
                     st.flash = (view == View::Checks)
                         .then(|| ("Проверка запущена, результат появится в журнале".into(), Instant::now()));
                 }
                 // The first pass finds the scroll limit, the second one uses it.
                 render_window(false, &mut canvas, &fonts, scale);
                 render_window(false, &mut canvas, &fonts, scale);
+                let mut fade = None;
+                let state = || GUI_STATE.get().unwrap().lock().unwrap();
+                let mut next = |canvas: &mut OffscreenCanvas| next_picture(false, canvas, &mut fade, &fonts, scale);
+                match name {
+                    "overview-wave" => {
+                        let start = Instant::now();
+                        state().motion.wave_since = start.checked_sub(Duration::from_millis(300));
+                        STALE.store(false, Ordering::Relaxed);
+                        for _ in 0..50 {
+                            assert_eq!(next(&mut canvas), state().motion.wave_place);
+                        }
+                        let wave = start.elapsed() / 50;
+                        let start = Instant::now();
+                        for _ in 0..50 {
+                            render_window(false, &mut canvas, &fonts, scale);
+                        }
+                        println!("scale {scale}: wave {wave:?}, whole window {:?}", start.elapsed() / 50);
+                        next(&mut canvas);
+                    }
+                    "general-moving" => {
+                        state().view = View::Overview;
+                        render_window(false, &mut canvas, &fonts, scale);
+                        state().open(View::General);
+                        STALE.store(true, Ordering::Relaxed);
+                        let start = Instant::now();
+                        assert!(next(&mut canvas).is_some());
+                        let first = start.elapsed();
+                        let start = Instant::now();
+                        // Without optimisation this may take longer than the whole movement.
+                        for _ in 0..5 {
+                            next(&mut canvas);
+                        }
+                        println!("scale {scale}: page starts in {first:?}, then {:?} each", start.elapsed() / 5);
+                    }
+                    "general-switch" => {
+                        // As if all of them had just been switched over.
+                        state().motion.switches.iter_mut().for_each(|shot| shot.on = !shot.on);
+                        canvas.fill_rect(RectI::new(0, 0, 1, 1), 0);
+                        STALE.store(true, Ordering::Relaxed);
+                        assert!(next(&mut canvas).is_some());
+                        assert!(state().motion.sliding.len() >= 4);
+                        std::thread::sleep(Duration::from_millis(8));
+                        next(&mut canvas);
+                    }
+                    _ => {}
+                }
                 let pixels = canvas.snapshot();
                 let mut bmp = Vec::with_capacity(54 + pixels.len() * 4);
                 bmp.extend(b"BM");
@@ -1092,5 +1325,50 @@ mod tests {
                 std::fs::write(dir.join(format!("{name}-{w}.bmp")), bmp).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn movements_start_fast_and_arrive() {
+        assert_eq!((ease(0.0).round(), ease(1.0), ease(7.0)), (0.0, 1.0, 1.0));
+        assert!(ease(0.1) > 0.3 && ease(0.5) > 0.9);
+        assert!((0..100).all(|i| ease(i as f32 / 100.0) <= ease((i + 1) as f32 / 100.0) + 1e-3));
+    }
+
+    #[test]
+    fn a_fade_goes_from_one_picture_to_the_other() {
+        let mut canvas = unsafe { OffscreenCanvas::new(std::ptr::null_mut(), 60, 20).unwrap() };
+        canvas.fill_rect(RectI::new(0, 0, 60, 20), PANEL);
+        let from = canvas.snapshot();
+        assert!(Fade::new(from.clone(), from.clone(), 60).is_none());
+        canvas.fill_rect(RectI::new(20, 5, 7, 3), TEXT);
+        let to = canvas.snapshot();
+        let mut fade = Fade::new(from.clone(), to.clone(), 60).unwrap();
+        assert_eq!(fade.rect, RectI::new(20, 5, 7, 3));
+        // From both sides, also when nothing of the page fits.
+        for distance in [14.0, -14.0, 17.5, -17.5, 0.0, 90.0, -90.0] {
+            fade.slide = Some((RectI::new(4, 2, 50, 16), distance));
+            fade.rect = RectI::new(0, 0, 60, 20);
+            for (t, picture) in [(0.0, &from), (1.0, &to)] {
+                canvas.draw_fade(&fade, t);
+                assert!(canvas.snapshot() == *picture, "{distance} {t}");
+            }
+            (1..40).for_each(|i| canvas.draw_fade(&fade, i as f32 / 40.0));
+        }
+
+        // Scrolled by whole lines nothing is mixed: line 5 goes up to line 1 by way of line 3.
+        let at = |y: usize| {
+            let mut picture = from.clone();
+            picture[y * 60 + 20..y * 60 + 27].fill(0xFF00_0000 | TEXT);
+            picture
+        };
+        let mut fade = Fade::new(at(5), at(1), 60).unwrap();
+        fade.scroll = Some((RectI::new(0, 0, 60, 20), 10.0, 14.0));
+        fade.rect = RectI::new(0, 0, 60, 20);
+        for (t, y) in [(0.0, 5), (0.5, 3), (1.0, 1)] {
+            canvas.draw_fade(&fade, t);
+            assert!(canvas.snapshot() == at(y), "{t}");
+        }
+        fade.scroll = Some((RectI::new(0, 3, 60, 9), 0.0, 500.0));
+        (0..40).for_each(|i| canvas.draw_fade(&fade, i as f32 / 40.0));
     }
 }

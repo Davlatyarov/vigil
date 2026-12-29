@@ -23,6 +23,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_USER, WNDCLASSW,
 };
 
+/// NIN_BALLOONUSERCLICK.
+const NOTIFICATION_CLICKED: u32 = WM_USER + 5;
 const WM_TRAYICON: u32 = WM_USER + 42;
 const TRAY_ICON_ID: u32 = 1;
 
@@ -247,7 +249,7 @@ unsafe extern "system" fn tray_wnd_proc(
             let event = (lparam as u32) & 0xFFFF;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 show_tray_context_menu(hwnd);
-            } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+            } else if [WM_LBUTTONUP, WM_LBUTTONDBLCLK, NOTIFICATION_CLICKED].contains(&event) {
                 if let Some(ctx) = TRAY_CTX.get() {
                     ctx.show_main_window();
                 }

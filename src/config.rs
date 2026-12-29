@@ -1,4 +1,4 @@
-use crate::decoys::{MAIN_DIR, OLD_MAIN_DIR};
+use crate::decoys::{default_main_dir, former_main_dir, MAIN_DIR, OLD_MAIN_DIR};
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use crate::signature::{self, Signature};
 use anyhow::{Context, Result};
@@ -30,7 +30,7 @@ pub struct ProtectedAppRule {
     pub allowed_executables: Vec<String>,
 }
 
-const BROWSERS: &str = "Браузеры";
+pub const BROWSERS: &str = "Браузеры";
 
 /// Antivirus programs read everything. All of these folders are closed to ordinary programs.
 const SECURITY_PROGRAMS: [&str; 11] = [
@@ -143,7 +143,7 @@ impl Default for GuardConfig {
             // A frozen program can be brought back if Vigil was wrong.
             response_mode: ResponseMode::Suspend,
             freeze_in_protected_apps: true,
-            canary_dir: PathBuf::from(MAIN_DIR),
+            canary_dir: default_main_dir(),
             poll_interval_ms: 150,
             use_kernel_audit_when_elevated: true,
             enable_notifications: true,
@@ -152,7 +152,7 @@ impl Default for GuardConfig {
             decoy_wallets: true,
             decoy_credentials: true,
             decoy_telegram: true,
-            deploy_documents_baits: false,
+            deploy_documents_baits: true,
             decoys_among_programs: true,
             log_file: PathBuf::from("canary_incidents.log"),
             incidents_file: default_incidents_file(),
@@ -247,8 +247,12 @@ impl GuardConfig {
             "c:\\program files\\telegram desktop\\telegram.exe".to_string(),
             "c:\\program files\\windowsapps\\telegrammessengerllp.telegramdesktop_*".to_string(),
         ];
+        // Anybody can put a Telegram.exe into the places searched above, so trust in the main
+        // session takes more than the name.
         for tg_exe in &discovered_tg_exes {
-            add_exe_and_updater(tg_exe, &mut main_tg_allowed);
+            if !self.lets_in(&main_tg_tdata, tg_exe) && is_telegram(tg_exe) {
+                add_exe_and_updater(tg_exe, &mut main_tg_allowed);
+            }
         }
 
         if main_tg_tdata.exists() {
@@ -271,8 +275,12 @@ impl GuardConfig {
                 if portable_tdata.exists()
                     && normalize_path_key(&portable_tdata) != main_tdata_norm
                 {
+                    // A new folder is taken as it is. Later only the real Telegram may join it.
+                    let known = self.has_rule_for(&portable_tdata);
                     let mut local_allowed = Vec::new();
-                    add_exe_and_updater(tg_exe, &mut local_allowed);
+                    if !known || (!self.lets_in(&portable_tdata, tg_exe) && is_telegram(tg_exe)) {
+                        add_exe_and_updater(tg_exe, &mut local_allowed);
+                    }
                     let label = format!("Telegram Desktop ({})", tg_dir.display());
                     if self.upsert_discovered_rule(
                         &label,
@@ -577,6 +585,42 @@ impl GuardConfig {
         added_count
     }
 
+    fn has_rule_for(&self, directory: &Path) -> bool {
+        let key = normalize_path_key(directory);
+        self.protected_apps.iter().any(|r| normalize_path_key(&r.directory) == key)
+    }
+
+    /// On the list already, which saves reading the program to check its signature.
+    fn lets_in(&self, directory: &Path, exe: &Path) -> bool {
+        let (key, exe) = (normalize_path_key(directory), normalize_path_key(exe));
+        self.protected_apps
+            .iter()
+            .any(|r| normalize_path_key(&r.directory) == key && r.allowed_executables.contains(&exe))
+    }
+
+    /// The session folder of this running messenger, if nobody guards it yet and the user has not
+    /// taken it off the list.
+    pub fn unguarded_session_of(&self, exe: &Path) -> Option<PathBuf> {
+        let dir = exe.parent()?;
+        let session = [dir.join("tdata"), dir.join(r"TelegramForcePortable\tdata")]
+            .into_iter()
+            .find(|session| session.is_dir())?;
+        let removed = self.removed_by_user.contains(&normalize_path_key(&session));
+        (!removed && !self.has_rule_for(&session)).then_some(session)
+    }
+
+    /// Starts to guard the session of a Telegram whose signature has been checked. It is allowed
+    /// into this folder only, not into the sessions of other copies.
+    pub fn guard_session(&mut self, exe: &Path, session: PathBuf) -> bool {
+        let mut allowed = Vec::new();
+        add_exe_and_updater(exe, &mut allowed);
+        for entry in &allowed {
+            self.publishers.insert(entry.clone(), vec![TELEGRAM_PUBLISHER.to_string()]);
+        }
+        let label = format!("Telegram Desktop ({})", exe.parent().unwrap_or(exe).display());
+        self.upsert_discovered_rule(&label, "Мессенджеры", session, allowed, true)
+    }
+
     fn upsert_discovered_rule(
         &mut self,
         name: &str,
@@ -731,6 +775,9 @@ impl GuardConfig {
         if cfg.canary_dir.file_name().is_some_and(|name| name == OLD_MAIN_DIR) {
             cfg.canary_dir.set_file_name(MAIN_DIR);
         }
+        if cfg.canary_dir == Path::new(MAIN_DIR) || cfg.canary_dir == former_main_dir() {
+            cfg.canary_dir = default_main_dir();
+        }
         // Parts of paths were accepted once and matched far too much.
         for rule in &mut cfg.protected_apps {
             rule.allowed_executables.retain(|entry| is_absolute(entry));
@@ -820,6 +867,7 @@ impl GuardConfig {
             || self
                 .rule_for(accessed_path)
                 .is_some_and(|rule| rule.allowed_executables.iter().any(|e| self.accepts(e, exe_path_lower)))
+            || (is_personal(accessed_path) && is_cloud_program(exe_path_lower))
     }
 
     /// The program lies where an allowed one should, but its signature is not the right one.
@@ -962,6 +1010,42 @@ fn is_inside(path: &str, dir: &str) -> bool {
         && path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
+/// The user's own folders, which clouds copy; not the data of programs.
+fn is_personal(path: &Path) -> bool {
+    let path = normalize_path_key(path);
+    let is_in = |name: &str| std::env::var(name).is_ok_and(|dir| is_inside(&path, &dir.to_lowercase()));
+    is_in("USERPROFILE") && !is_in("APPDATA") && !is_in("LOCALAPPDATA")
+}
+
+/// Programs that copy personal folders into a cloud. They get to the decoys there, but not to
+/// passwords and sessions.
+fn is_cloud_program(exe_path_lower: &str) -> bool {
+    const ADMIN_ONLY: [&str; 7] = [
+        r"c:\program files\microsoft onedrive\",
+        r"c:\program files (x86)\microsoft onedrive\",
+        r"c:\program files\dropbox\",
+        r"c:\program files (x86)\dropbox\",
+        r"c:\program files\google\drive file stream\",
+        r"c:\program files\google\drive\",
+        r"c:\program files\windowsapps\appleinc.icloud_*",
+    ];
+    // Anybody can write here, so the publisher decides.
+    const SIGNED: [(&str, &str, &str, &str); 2] = [
+        ("LOCALAPPDATA", r"microsoft\onedrive\", "onedrive", "Microsoft Corporation"),
+        ("APPDATA", r"yandex\yandexdisk2\", "yandexdisk", "YANDEX LLC"),
+    ];
+    if ADMIN_ONLY.iter().any(|entry| entry_covers(entry, exe_path_lower)) {
+        return true;
+    }
+    let program = exe_path_lower.rsplit('\\').next().unwrap_or("");
+    SIGNED.iter().any(|(home, folder, name, publisher)| {
+        std::env::var(home)
+            .is_ok_and(|home| exe_path_lower.starts_with(&format!(r"{}\{folder}", home.to_lowercase())))
+            && program.starts_with(name)
+            && matches!(signature::check(exe_path_lower), Signature::Valid(found) if found == *publisher)
+    })
+}
+
 /// Folders in which only administrators can put programs.
 fn is_admin_only(path_lower: &str) -> bool {
     static DIRS: OnceLock<Vec<String>> = OnceLock::new();
@@ -1049,6 +1133,13 @@ fn collect_telegram_exes_in_parent(parent: &Path, out: &mut Vec<PathBuf>) {
             }
         }
     }
+}
+
+const TELEGRAM_PUBLISHER: &str = "Telegram FZ-LLC";
+
+/// Reads the whole program, so not for frequent use.
+pub fn is_telegram(exe: &Path) -> bool {
+    matches!(signature::check(&exe.to_string_lossy()), Signature::Valid(name) if name == TELEGRAM_PUBLISHER)
 }
 
 fn add_exe_and_updater(exe_path: &Path, allowed: &mut Vec<String>) {
@@ -1413,5 +1504,68 @@ mod tests {
         let loaded = GuardConfig::load_or_create(&path).unwrap();
         assert!(loaded.load_warning.is_some() && loaded.protection_enabled);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_telegram_gets_its_own_session_guarded() {
+        let base = std::env::temp_dir().join(format!("vigil-tg-{}", std::process::id()));
+        let (plain, portable, bare) = (base.join("a"), base.join("b"), base.join("c"));
+        for dir in [plain.join("tdata"), portable.join(r"TelegramForcePortable\tdata"), bare.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut cfg = GuardConfig::bare_for_tests();
+        let exe = |dir: &Path| dir.join("Telegram.exe");
+        assert_eq!(cfg.unguarded_session_of(&exe(&bare)), None);
+        assert_eq!(
+            cfg.unguarded_session_of(&exe(&portable)),
+            Some(portable.join(r"TelegramForcePortable\tdata"))
+        );
+        let session = cfg.unguarded_session_of(&exe(&plain)).unwrap();
+        assert!(cfg.guard_session(&exe(&plain), session.clone()));
+        assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None, "guarded now");
+        assert!(cfg.protected_apps[0].enabled);
+        // A file of that name without Telegram's signature is not let in.
+        fs::write(exe(&plain), "not Telegram").unwrap();
+        let low = exe(&plain).to_string_lossy().to_lowercase();
+        assert!(!is_telegram(&exe(&plain)));
+        assert!(!cfg.is_process_allowed(&low, &session.join("key_datas")));
+        // Taken off the list by the user: stays off.
+        cfg.remove_protected_app(0);
+        assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs VIGIL_TELEGRAM, the path of a real Telegram"]
+    fn the_real_telegram_is_recognised() {
+        let exe = PathBuf::from(std::env::var("VIGIL_TELEGRAM").unwrap());
+        let start = std::time::Instant::now();
+        assert!(is_telegram(&exe));
+        println!("signature read in {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        let running = crate::responder::running_messengers();
+        println!("running {running:?} in {:?}", start.elapsed());
+        assert!(running.contains(&exe));
+        let mut cfg = GuardConfig::bare_for_tests();
+        let session = cfg.unguarded_session_of(&exe).unwrap();
+        assert!(cfg.guard_session(&exe, session.clone()));
+        let low = exe.to_string_lossy().to_lowercase();
+        assert!(cfg.is_process_allowed(&low, &session.join("key_datas")));
+        assert!(!cfg.is_process_allowed(r"c:\users\x\telegram.exe", &session.join("key_datas")));
+    }
+
+    #[test]
+    fn clouds_reach_personal_folders_only() {
+        let cfg = GuardConfig::bare_for_tests();
+        let var = |name: &str| PathBuf::from(std::env::var(name).unwrap());
+        let seed = var("USERPROFILE").join(r"Desktop\Wallets\seed phrase.txt");
+        let session = var("APPDATA").join(r"Telegram Desktop\tdata\key_datas");
+        let drive = r"c:\program files\google\drive file stream\99.0\googledrivefs.exe";
+        assert!(cfg.is_process_allowed(drive, &seed));
+        assert!(!cfg.is_process_allowed(drive, &session));
+        assert!(!cfg.is_process_allowed(r"c:\users\x\downloads\googledrivefs.exe", &seed));
+        // The right place and name, but not signed by Microsoft (here: no such file).
+        let fake = var("LOCALAPPDATA").join(r"Microsoft\OneDrive\OneDrive-no-such.exe");
+        assert!(!cfg.is_process_allowed(&fake.to_string_lossy().to_lowercase(), &seed));
     }
 }

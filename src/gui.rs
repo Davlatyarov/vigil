@@ -1,4 +1,5 @@
 use crate::autostart::{is_admin_autostart_enabled, is_autostart_enabled, set_autostart};
+use crate::decoys::Answer;
 use crate::canvas::{trim_process_working_set, RectI, RendererCache};
 use crate::config::ResponseMode;
 use crate::incidents::{IncidentRecord, IncidentStatus};
@@ -12,10 +13,17 @@ use std::hash::{Hash, Hasher};
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
     MONITORINFO, PAINTSTRUCT,
@@ -35,7 +43,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
-    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
+    GetForegroundWindow, IsIconic, IsWindowVisible, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, ICON_BIG, ICON_SMALL, IDC_ARROW,
     IDC_HAND, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING,
@@ -107,6 +115,8 @@ enum UiAction {
     ToggleDocumentsBaits,
     ToggleProgramDecoys,
     OpenDecoysFolder,
+    ClaimDecoy(PathBuf),
+    RestoreDecoy(PathBuf),
 
     // Incidents & Right-Click Whitelisting
     SelectIncident(u64),
@@ -160,6 +170,85 @@ struct GuiRuntimeState {
     flash: Option<(String, Instant)>,
     /// What the last drawing showed, to repaint only when something changed.
     shown: u64,
+    motion: Motion,
+}
+
+/// Short movements: pages, buttons and switches change over softly, and now and then a wave goes
+/// out from the emblem while the protection is on. Nothing is drawn or timed between them.
+#[derive(Default)]
+struct Motion {
+    /// A page was opened and comes in from this side: 1 is the right, -1 the left.
+    opened: Option<f32>,
+    /// Switches as last drawn.
+    switches: Vec<SwitchShot>,
+    /// The scroll position on screen; the page moves from it to the wanted one.
+    shown_scroll: f32,
+    /// The handle of the scroll bar, and where it is coming from.
+    thumb: RectI,
+    thumb_from: Option<RectI>,
+    sliding: Vec<(RectI, Instant)>,
+    /// The line under the current tab, and where it is coming from.
+    tab_line: RectI,
+    tab_line_from: Option<RectI>,
+    /// Where the emblem is on the overview while the protection is on.
+    wave_place: Option<RectI>,
+    wave_since: Option<Instant>,
+}
+
+/// All that is needed to draw a switch again without the rest of its page.
+#[derive(Clone, Copy)]
+struct SwitchShot {
+    rect: RectI,
+    clip: Option<RectI>,
+    on: bool,
+    hovered: bool,
+}
+
+const PAGE_TIME: Duration = Duration::from_millis(250);
+const SHORT_TIME: Duration = Duration::from_millis(167);
+const WAVE_TIME: Duration = Duration::from_millis(1400);
+const WAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// The content has changed, so the window has to be drawn anew and not only shown again.
+static STALE: AtomicBool = AtomicBool::new(true);
+
+pub unsafe fn refresh(hwnd: HWND) {
+    STALE.store(true, Ordering::Relaxed);
+    InvalidateRect(hwnd, std::ptr::null(), FALSE);
+}
+
+/// How far a movement has come, from 0 to 1. It starts fast and settles gently: the curve
+/// cubic-bezier(0.1, 0.9, 0.2, 1) of Windows 11.
+fn progress(since: Instant, time: Duration) -> f32 {
+    ease(since.elapsed().as_secs_f32() / time.as_secs_f32())
+}
+
+fn ease(x: f32) -> f32 {
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let curve = |t: f32, a: f32, b: f32| 3.0 * (1.0 - t) * t * ((1.0 - t) * a + t * b) + t * t * t;
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..18 {
+        let mid = (low + high) / 2.0;
+        if curve(mid, 0.1, 0.2) < x {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let y = curve(low, 0.9, 1.0);
+    // The rest of the way is less than anybody can see.
+    if y > 0.996 { 1.0 } else { y }
+}
+
+/// Follows the setting "Animation effects" of Windows.
+fn animations_on() -> bool {
+    let mut on: i32 = 1;
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0);
+    }
+    on != 0
 }
 
 impl GuiRuntimeState {
@@ -175,14 +264,23 @@ impl GuiRuntimeState {
             incident_rows: Vec::new(),
             flash: None,
             shown: 0,
+            motion: Motion::default(),
         }
     }
 
     fn open(&mut self, view: View) {
+        let side = if (view as i32) < self.view as i32 { -1.0 } else { 1.0 };
         self.view = view;
         self.scroll = 0;
         self.max_scroll = 0;
         self.flash = None;
+        self.motion = Motion {
+            opened: Some(side),
+            tab_line: self.motion.tab_line,
+            // The next wave comes when the page has settled.
+            wave_since: Some(Instant::now().checked_sub(WAVE_TIME).unwrap_or_else(Instant::now)),
+            ..Motion::default()
+        };
     }
 }
 
@@ -295,6 +393,60 @@ pub fn create_and_run_gui(ctx: Arc<AppContext>, start_hidden: bool) -> Result<()
     }
 
     Ok(())
+}
+
+/// Waits for the screen to take the last picture and asks for the next one, so that the movement
+/// keeps to the refresh rate of the screen, whatever it is.
+unsafe fn next_frame(hwnd: HWND, moving: RectI, drawn_at: Instant) {
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return;
+    }
+    let wave_only = GUI_STATE
+        .get()
+        .is_some_and(|l| l.lock().is_ok_and(|st| st.motion.wave_place == Some(moving)));
+    // The slow wave looks the same with fewer pictures.
+    let at_least = Duration::from_millis(if wave_only { 12 } else { 3 });
+    wait_for_screen(drawn_at + at_least);
+    InvalidateRect(hwnd, &moving.to_win_rect(), FALSE);
+}
+
+/// Sleeps until the screen begins its first refresh after `earliest`. `DwmFlush` would be simpler,
+/// but with large pictures it lets every other refresh pass.
+unsafe fn wait_for_screen(earliest: Instant) {
+    let mut info: DWM_TIMING_INFO = zeroed();
+    info.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    let (mut now, mut per_second) = (0i64, 0i64);
+    let known = DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut info) == 0;
+    QueryPerformanceCounter(&mut now);
+    QueryPerformanceFrequency(&mut per_second);
+    let per_second = per_second.max(1) as f64;
+    let (refresh, period) = (info.qpcVBlank, info.qpcRefreshPeriod);
+    // From 20 to 1000 pictures a second; anything else is not a screen.
+    let period = if known && (0.001..0.05).contains(&(period as f64 / per_second)) {
+        period as f64 / per_second
+    } else {
+        1.0 / 60.0
+    };
+    let since_refresh = now.wrapping_sub(refresh as i64) as f64 / per_second;
+    let at_least = earliest.saturating_duration_since(Instant::now()).as_secs_f64();
+    // `rem_euclid`: the refresh told may also be the coming one.
+    let wait = at_least + period - (since_refresh + at_least).rem_euclid(period);
+
+    let timer = CreateWaitableTimerExW(
+        std::ptr::null(),
+        std::ptr::null(),
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS,
+    );
+    let due = -((wait * 1e7) as i64).max(1);
+    if timer.is_null() || SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) == 0 {
+        std::thread::sleep(Duration::from_secs_f64(wait));
+    } else {
+        WaitForSingleObject(timer, 100);
+    }
+    if !timer.is_null() {
+        CloseHandle(timer);
+    }
 }
 
 unsafe fn allow_uipi_show_window(hwnd: HWND) {
@@ -474,12 +626,12 @@ unsafe extern "system" fn gui_wnd_proc(
                     }
                 }
             } else {
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
             }
             0
         }
         WM_DPICHANGED => {
-            InvalidateRect(hwnd, std::ptr::null(), FALSE);
+            refresh(hwnd);
             0
         }
         WM_TIMER => {
@@ -489,6 +641,7 @@ unsafe extern "system" fn gui_wnd_proc(
             }
             let now_shown = content_signature();
             let mut repaint = false;
+            let in_front = GetForegroundWindow() == hwnd;
             if let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) {
                 if st.flash.as_ref().is_some_and(|(_, since)| since.elapsed() >= FLASH_TIME) {
                     st.flash = None;
@@ -498,9 +651,18 @@ unsafe extern "system" fn gui_wnd_proc(
                     st.shown = now_shown;
                     repaint = true;
                 }
+                if in_front
+                    && st.motion.wave_since.is_none_or(|at| at.elapsed() >= WAVE_EVERY)
+                    && animations_on()
+                {
+                    if let Some(place) = st.motion.wave_place {
+                        st.motion.wave_since = Some(Instant::now());
+                        InvalidateRect(hwnd, &place.to_win_rect(), FALSE);
+                    }
+                }
             }
             if repaint {
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
             }
             0
         }
@@ -521,7 +683,7 @@ unsafe extern "system" fn gui_wnd_proc(
             }
             // Repaint ONLY when hovered control actually changes -> ZERO memory/CPU spikes on mouse move!
             if hover_changed {
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
             }
             0
         }
@@ -547,7 +709,7 @@ unsafe extern "system" fn gui_wnd_proc(
             if let Some(Ok(mut st)) = GUI_STATE.get().map(|l| l.lock()) {
                 st.scroll = (st.scroll - delta * notch / 120).clamp(0, st.max_scroll);
             }
-            InvalidateRect(hwnd, std::ptr::null(), FALSE);
+            refresh(hwnd);
             0
         }
         WM_LBUTTONDOWN => {
@@ -564,7 +726,7 @@ unsafe extern "system" fn gui_wnd_proc(
 
             if let Some(act) = clicked_action {
                 handle_ui_action(hwnd, act);
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
             }
             0
         }
@@ -587,9 +749,9 @@ unsafe extern "system" fn gui_wnd_proc(
                 if let Some(ctx) = GUI_CTX.get() {
                     ctx.selected_incident_id.store(rec.id, Ordering::Relaxed);
                 }
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
                 show_incident_right_click_menu(hwnd, &rec);
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                refresh(hwnd);
             }
             0
         }
@@ -601,27 +763,24 @@ unsafe extern "system" fn gui_wnd_proc(
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
 
+            let drawn_at = Instant::now();
+            let mut moving = None;
             if w > 0 && h > 0 {
                 let dpi = get_window_dpi(hwnd);
-                let scale = dpi as f32 / 96.0;
-                if let Some(cache_lock) = RENDER_CACHE.get() {
-                    if let Ok(mut cache) = cache_lock.lock() {
-                        if cache.prepare(hdc, w, h, dpi) {
-                            let RendererCache {
-                                ref mut canvas,
-                                ref fonts,
-                                ..
-                            } = *cache;
-                            let c = canvas.as_mut().unwrap();
-                            let f = fonts.as_ref().unwrap();
-                            render::render_window(IsZoomed(hwnd) != 0, c, f, scale);
-                            c.present(hdc);
-                        }
+                if let Some(Ok(mut cache)) = RENDER_CACHE.get().map(|l| l.lock()) {
+                    if cache.prepare(hdc, w, h, dpi) {
+                        let RendererCache { canvas, fonts, fade, .. } = &mut *cache;
+                        let (c, f) = (canvas.as_mut().unwrap(), fonts.as_ref().unwrap());
+                        moving = render::next_picture(IsZoomed(hwnd) != 0, c, fade, f, dpi as f32 / 96.0);
+                        c.present(hdc);
                     }
                 }
             }
 
             EndPaint(hwnd, &ps);
+            if let Some(moving) = moving {
+                next_frame(hwnd, moving, drawn_at);
+            }
             0
         }
         WM_CLOSE => {
@@ -846,6 +1005,14 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::ToggleProgramDecoys => {
             ctx.update_config(|c| c.decoys_among_programs = !c.decoys_among_programs);
+        }
+        UiAction::ClaimDecoy(path) => {
+            if let Some(answer) = ask_about_claimed_file(hwnd, &path) {
+                set_flash_message(&ctx.answer_changed_decoy(&path, answer));
+            }
+        }
+        UiAction::RestoreDecoy(path) => {
+            set_flash_message(&ctx.answer_changed_decoy(&path, Answer::Restore));
         }
         UiAction::OpenDecoysFolder => {
             if let Ok(t) = ctx.targets.read() {
@@ -1189,6 +1356,24 @@ fn prompt_browse_folder_dialog(owner: HWND, title_text: &str) -> Option<PathBuf>
 }
 
 /// Hash of the data on screen that can change without a click.
+/// `None` if the user has changed their mind.
+fn ask_about_claimed_file(owner: HWND, path: &Path) -> Option<Answer> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let question = format!(
+        "Файл «{name}» станет вашим, и Vigil перестанет его охранять как ловушку.\n\n\
+         Советуем переименовать его: файлы с таким именем вирусы ищут в первую очередь.\n\n\
+         • «Да»: переименовать, а на его место поставить новую ловушку\n\
+         • «Нет»: оставить имя. Новая ловушка появится рядом, если для неё есть другое имя\n\
+         • «Отмена»: ничего не менять, файл останется ловушкой"
+    );
+    let (question, title) = (wide_null(&question), wide_null("Vigil"));
+    match unsafe { MessageBoxW(owner, question.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
+        IDYES => Some(Answer::MineRename),
+        IDNO => Some(Answer::MineKeep),
+        _ => None,
+    }
+}
+
 fn content_signature() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if let Some(ctx) = GUI_CTX.get() {
@@ -1197,6 +1382,9 @@ fn content_signature() -> u64 {
             for r in store.records.iter().take(20) {
                 (r.id, r.status.label_ru()).hash(&mut h);
             }
+        }
+        if let Ok(targets) = ctx.targets.read() {
+            targets.changed_decoys.hash(&mut h);
         }
         ctx.clipper.status_note().hash(&mut h);
         ctx.clipper.is_probe_running().hash(&mut h);

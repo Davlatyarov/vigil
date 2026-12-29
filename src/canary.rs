@@ -1,5 +1,6 @@
 use crate::config::GuardConfig;
 use crate::decoys::{self, Homes};
+use crate::ledger;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,9 @@ pub struct WatchedTargets {
     /// Decoy files, and the folders they lie in.
     pub canary_files: Vec<PathBuf>,
     pub canary_dirs: Vec<PathBuf>,
+    pub among_programs: Vec<decoys::ProgramFolder>,
+    /// Decoys that somebody has changed; the user has to say what they are.
+    pub changed_decoys: Vec<PathBuf>,
     pub protected_groups: Vec<(PathBuf, Vec<PathBuf>)>,
     pub browser_groups: Vec<(PathBuf, Vec<PathBuf>)>,
 }
@@ -28,15 +32,27 @@ impl WatchedTargets {
 /// Brings the decoys on disk in line with the settings and collects everything to be watched.
 pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<WatchedTargets> {
     let main = cfg.resolved_canary_dir(base_dir);
-    fs::create_dir_all(&main)
-        .with_context(|| format!("Не удалось создать папку ловушек: {}", main.display()))?;
+    if !main.exists() {
+        fs::create_dir_all(&main)
+            .with_context(|| format!("Не удалось создать папку ловушек: {}", main.display()))?;
+        decoys::hide(&main);
+    }
     let canary_root = clean_win_path(&main);
-    let deployed = decoys::deploy(cfg, &Homes::of_this_user(canary_root.clone()))
+    // Up to version 2.4 they lay next to the program, where no thief looks, and in 2.5 in a folder
+    // with the same name everywhere.
+    for former in [base_dir.join(decoys::MAIN_DIR), decoys::former_main_dir()] {
+        if former.is_dir() && clean_win_path(&former) != canary_root {
+            decoys::withdraw_main(&former);
+        }
+    }
+    let deployed = decoys::deploy(cfg, &Homes::of_this_user(canary_root.clone()), &base_dir.join(ledger::FILE_NAME))
         .context("Не удалось создать ловушки")?;
     Ok(WatchedTargets {
         canary_root,
         canary_files: deployed.files,
         canary_dirs: deployed.dirs,
+        among_programs: deployed.among_programs,
+        changed_decoys: deployed.changed,
         protected_groups: collect_protected_groups(cfg),
         browser_groups: collect_browser_groups(cfg),
     })
@@ -136,6 +152,9 @@ fn collect_browser_secrets(dir: &Path) -> Vec<PathBuf> {
         let network = profile.join("Network");
         if !network.exists() && !profile.join("Preferences").exists() {
             continue;
+        }
+        if profile.file_name().is_some_and(|name| decoys::is_profile_name(&name.to_string_lossy())) && !profile.join("Preferences").exists() {
+            continue; // Watched as a decoy.
         }
         for place in [&profile, &network] {
             let entries = fs::read_dir(place).into_iter().flatten().flatten();

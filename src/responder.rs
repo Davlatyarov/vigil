@@ -6,10 +6,15 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::zeroed;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use windows_sys::Win32::Foundation::{CloseHandle, FALSE, FILETIME, HANDLE, SYSTEMTIME};
+use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FALSE, FILETIME, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{
@@ -24,9 +29,18 @@ struct HandledProcess {
     exe_name_lower: String,
 }
 
+impl HandledProcess {
+    /// `started == 0`: the process is gone, so this is a late event from it.
+    fn is(&self, started: u64, exe_name: &str) -> bool {
+        self.exe_name_lower == exe_name && (started == 0 || self.started == started)
+    }
+}
+
+/// Clones share the memory of handled processes, so that two detectors do not report one twice.
+#[derive(Clone)]
 pub struct IncidentResponder {
     /// Last handled process per PID. Windows reuses PIDs, so the PID alone is not an identity.
-    handled: HashMap<u32, HandledProcess>,
+    handled: Arc<Mutex<HashMap<u32, HandledProcess>>>,
     self_pid: u32,
     ctx: Option<Arc<AppContext>>,
 }
@@ -35,7 +49,7 @@ impl IncidentResponder {
     pub fn new(ctx: Option<Arc<AppContext>>) -> Self {
         let self_pid = unsafe { GetCurrentProcessId() };
         Self {
-            handled: HashMap::new(),
+            handled: Arc::default(),
             self_pid,
             ctx,
         }
@@ -75,20 +89,21 @@ impl IncidentResponder {
             return false;
         }
 
+        // A wallet just installed into a folder that held only decoys so far.
+        if !is_protected_app
+            && self.ctx.as_ref().is_some_and(|c| {
+                crate::decoys::is_taken_over(&c.targets.read().unwrap().among_programs, target_file)
+            })
+        {
+            return false;
+        }
+
         let exe_name = exe_name_lower(&resolved_path);
-        if self.already_handled(pid, started, &exe_name) {
+        if !self.claim(pid, started, exe_name) {
             return false;
         }
 
         let status = respond_to_process(cfg.response_for(is_protected_app), pid, started);
-
-        self.handled.insert(
-            pid,
-            HandledProcess {
-                started,
-                exe_name_lower: exe_name,
-            },
-        );
 
         let timestamp = format_local_timestamp();
         let proc_short = Path::new(&resolved_path)
@@ -177,10 +192,18 @@ impl IncidentResponder {
     }
 
     fn already_handled(&self, pid: u32, started: u64, exe_name: &str) -> bool {
-        self.handled.get(&pid).is_some_and(|prev| {
-            // `started == 0`: the process is gone, so this is a late event from it.
-            prev.exe_name_lower == exe_name && (started == 0 || prev.started == started)
-        })
+        self.handled.lock().unwrap().get(&pid).is_some_and(|prev| prev.is(started, exe_name))
+    }
+
+    /// Takes the process over, unless it has been handled already. In one step, because several
+    /// detectors may notice it at the same time.
+    fn claim(&self, pid: u32, started: u64, exe_name_lower: String) -> bool {
+        let mut handled = self.handled.lock().unwrap();
+        if handled.get(&pid).is_some_and(|prev| prev.is(started, &exe_name_lower)) {
+            return false;
+        }
+        handled.insert(pid, HandledProcess { started, exe_name_lower });
+        true
     }
 }
 
@@ -224,6 +247,32 @@ pub fn query_process_identity(pid: u32) -> Option<(String, u64)> {
             None
         }
     }
+}
+
+/// Programs of running Telegram copies, going by their names alone.
+pub fn running_messengers() -> Vec<PathBuf> {
+    const NAMES: [&str; 4] = ["telegram.exe", "ayugram.exe", "kotatogram.exe", "64gram.exe"];
+    let mut found = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+            if NAMES.contains(&name.as_str()) {
+                let path = query_process_image_path(entry.th32ProcessID).map(PathBuf::from);
+                found.extend(path.filter(|p| !found.contains(p)));
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    found
 }
 
 pub fn query_process_image_path(pid: u32) -> Option<String> {
@@ -353,8 +402,8 @@ mod tests {
 
     #[test]
     fn reused_pid_is_not_treated_as_handled() {
-        let mut r = IncidentResponder::new(None);
-        r.handled.insert(
+        let r = IncidentResponder::new(None);
+        r.handled.lock().unwrap().insert(
             42,
             HandledProcess {
                 started: 100,

@@ -1,16 +1,16 @@
 use crate::autostart::{current_user_sid, is_autostart_enabled, set_autostart};
+use crate::decoys::Answer;
 use crate::canary::{deploy_and_collect_targets, WatchedTargets};
 use crate::clipper::ClipperShield;
 use crate::config::GuardConfig;
 use crate::incidents::IncidentStore;
 use crate::monitor::is_process_elevated;
 use crate::tray::send_tray_notification;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use windows_sys::Win32::Foundation::{FALSE, HWND};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -32,6 +32,8 @@ pub struct AppContext {
     pub first_close_notified: AtomicBool,
     pub is_elevated: bool,
     pub kernel_audit_active: AtomicBool,
+    /// Changed decoys the user has been told about.
+    told_changed: Mutex<Vec<PathBuf>>,
 }
 
 impl AppContext {
@@ -59,6 +61,7 @@ impl AppContext {
             first_close_notified: AtomicBool::new(false),
             is_elevated: is_process_elevated(),
             kernel_audit_active: AtomicBool::new(false),
+            told_changed: Mutex::new(Vec::new()),
         })
     }
 
@@ -92,13 +95,50 @@ impl AppContext {
         if let Ok(targets) = deploy_and_collect_targets(&cfg, &self.base_dir) {
             *self.targets.write().unwrap() = targets;
         }
+        drop(cfg);
+        self.tell_about_changed_decoys();
+    }
+
+    fn tell_about_changed_decoys(&self) {
+        let changed = self.targets.read().unwrap().changed_decoys.clone();
+        let new: Vec<PathBuf> = {
+            let mut told = self.told_changed.lock().unwrap();
+            let new = changed.iter().filter(|path| !told.contains(path)).cloned().collect();
+            *told = changed;
+            new
+        };
+        let Some(path) = new.first() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = match new.len() {
+            1 => format!("Файл «{name}» кто-то изменил. Он пока охраняется. Откройте Vigil и ответьте, ваш ли это файл."),
+            n => format!("Изменены ловушки: {n}, среди них «{name}». Они пока охраняются. Откройте Vigil и ответьте, ваши ли это файлы."),
+        };
+        self.notify("Ловушку изменили", &text, true);
+        self.request_gui_repaint();
+    }
+
+    /// Does what the user decided about a changed decoy; returns what to tell them.
+    pub fn answer_changed_decoy(&self, path: &Path, answer: Answer) -> String {
+        let done = crate::decoys::answer(&self.base_dir.join(crate::ledger::FILE_NAME), path, answer);
+        self.refresh_targets();
+        match done {
+            Ok(Some(now)) if answer == Answer::MineRename => {
+                let name = now.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                format!("Файл теперь называется «{name}», на его месте новая ловушка")
+            }
+            Ok(Some(_)) => "Файл остался вашим, Vigil его больше не охраняет как ловушку".to_string(),
+            Ok(None) => "Изменённый файл в корзине, ловушка снова на месте".to_string(),
+            Err(e) => format!("Не получилось: {e}"),
+        }
     }
 
     pub fn request_gui_repaint(&self) {
         let raw = self.gui_hwnd.load(Ordering::Relaxed);
         if raw != 0 {
             unsafe {
-                InvalidateRect(raw as HWND, std::ptr::null(), FALSE);
+                crate::gui::refresh(raw as HWND);
             }
         }
     }
@@ -111,7 +151,7 @@ impl AppContext {
                 ShowWindow(hwnd, SW_RESTORE);
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 SetForegroundWindow(hwnd);
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                crate::gui::refresh(hwnd);
             }
         }
     }

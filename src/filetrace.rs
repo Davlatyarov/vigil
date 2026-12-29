@@ -1,0 +1,482 @@
+//! Hears about reads of guarded files directly from the kernel (ETW), within milliseconds. The
+//! Security log tells the same about a second later and stays in use for what is missed here:
+//! mapped files, short names, links, and everything without a fresh open.
+
+use crate::canary::{is_browser_secret, is_extension_data, is_sensitive_protected_file, WatchedTargets};
+use crate::config::GuardConfig;
+use crate::state::wide_null;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows_sys::Win32::System::Diagnostics::Etw::*;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+
+pub const SESSION: &str = "VigilFileTrace";
+/// Microsoft-Windows-Kernel-File
+const KERNEL_FILE: GUID = GUID::from_u128(0xedd08927_9cc4_4e65_b970_c2560fb5c289);
+const KEYWORDS: u64 = 0x80 | 0x100; // create, read
+const CREATE: u16 = 12;
+const READ: u16 = 15;
+/// `FlushTimer` counts milliseconds; missing in windows-sys.
+const USE_MS_FLUSH_TIMER: u32 = 0x10;
+const FLUSH_MS: u32 = 10;
+/// A read counts only this soon after the open: the kernel reuses the addresses of file objects.
+/// Later reads are left to the Security log.
+const OPEN_IS_FRESH: Duration = Duration::from_secs(2);
+
+/// What is guarded, in the form in which file events can be compared with it.
+#[derive(Default, Clone, PartialEq)]
+pub struct WatchList {
+    /// The files themselves, not their folder: other files there may belong to the user.
+    decoys: HashSet<String>,
+    /// Guarded folders, and whether they belong to a browser.
+    folders: Vec<(String, bool)>,
+}
+
+impl WatchList {
+    pub fn new(cfg: &GuardConfig, targets: &WatchedTargets) -> Self {
+        Self {
+            decoys: targets.canary_files.iter().map(|f| f.to_string_lossy().to_lowercase()).collect(),
+            folders: cfg
+                .protected_apps
+                .iter()
+                .filter(|r| r.enabled && r.directory.exists())
+                .map(|r| {
+                    let dir = r.directory.to_string_lossy().trim_end_matches('\\').to_lowercase();
+                    (format!("{dir}\\"), r.is_browser())
+                })
+                .collect(),
+        }
+    }
+
+    fn folder(&self, path_lower: &str) -> Option<bool> {
+        self.folders.iter().find(|(dir, _)| path_lower.starts_with(dir)).map(|(_, browser)| *browser)
+    }
+
+    /// Cheap first look, without touching the file.
+    fn may_concern(&self, path_lower: &str) -> bool {
+        self.decoys.contains(path_lower) || self.folder(path_lower).is_some()
+    }
+
+    /// `None`: nothing to guard. Otherwise whether the file belongs to a protected program.
+    pub fn is_app_file(&self, path_lower: &str) -> Option<bool> {
+        if self.decoys.contains(path_lower) {
+            return Some(false);
+        }
+        let path = Path::new(path_lower);
+        let secret = if self.folder(path_lower)? {
+            is_browser_secret(path) || is_extension_data(path)
+        } else {
+            is_sensitive_protected_file(path)
+        };
+        secret.then_some(true)
+    }
+}
+
+/// Called with the reader, the file, and whether the file belongs to a protected program.
+type OnRead = Box<dyn FnMut(u32, &Path, bool) + Send>;
+
+struct Listener {
+    list: Arc<RwLock<WatchList>>,
+    /// `\Device\HarddiskVolume3\` and the drive letter it stands for.
+    drives: Vec<(String, String)>,
+    /// Guarded files just opened, by file object, with the program that opened them.
+    opened: HashMap<u64, (u32, String, Instant)>,
+    on_read: OnRead,
+    #[cfg(test)]
+    events: Arc<AtomicU64>,
+}
+
+impl Listener {
+    fn event(&mut self, id: u16, pid: u32, data: &[u8]) {
+        #[cfg(test)]
+        self.events.fetch_add(1, Ordering::Relaxed);
+        let pointer = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+        match id {
+            CREATE => {
+                let Some(object) = pointer(8) else { return };
+                let path = data.get(32..).and_then(|name| self.dos_path(name));
+                match path {
+                    Some(path) if self.list.read().unwrap().may_concern(&path.to_lowercase()) => {
+                        self.opened.insert(object, (pid, path, Instant::now()));
+                    }
+                    _ => {
+                        self.opened.remove(&object);
+                    }
+                }
+            }
+            READ if !self.opened.is_empty() => {
+                let Some(object) = pointer(16) else { return };
+                if self.opened.get(&object).is_none_or(|(opener, ..)| *opener != pid) {
+                    return;
+                }
+                // One look per open is enough; browsers read their own files all the time.
+                let Some((_, path, at)) = self.opened.remove(&object) else { return };
+                if at.elapsed() > OPEN_IS_FRESH {
+                    return;
+                }
+                let of_app = self.list.read().unwrap().is_app_file(&path.to_lowercase());
+                if let Some(of_app) = of_app {
+                    (self.on_read)(pid, Path::new(&path), of_app);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The path with a drive letter.
+    fn dos_path(&self, name: &[u8]) -> Option<String> {
+        let units = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0);
+        let path: String = char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        self.drives.iter().find_map(|(device, drive)| {
+            let start = path.get(..device.len())?;
+            start.eq_ignore_ascii_case(device).then(|| format!("{drive}{}", &path[device.len()..]))
+        })
+    }
+}
+
+unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
+    let record = &*record;
+    let pid = record.EventHeader.ProcessId;
+    let descriptor = &record.EventHeader.EventDescriptor;
+    // Version 1 of the events has been in use since Windows 8.
+    if record.UserData.is_null() || descriptor.Version == 0 || pid <= 4 || pid == std::process::id() {
+        return;
+    }
+    let data = std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize);
+    let listener = &mut *(record.UserContext as *mut Listener);
+    listener.event(descriptor.Id, pid, data);
+}
+
+fn drives() -> Vec<(String, String)> {
+    (b'A'..=b'Z')
+        .filter_map(|letter| {
+            let drive = format!("{}:", letter as char);
+            let mut buf = [0u16; 512];
+            let len = unsafe {
+                QueryDosDeviceW(wide_null(&drive).as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+            };
+            let end = buf.iter().position(|&c| c == 0)?;
+            (len > 0).then(|| {
+                (format!("{}\\", String::from_utf16_lossy(&buf[..end])), format!("{drive}\\"))
+            })
+        })
+        .collect()
+}
+
+#[repr(C)]
+struct Properties {
+    head: EVENT_TRACE_PROPERTIES,
+    name: [u16; 128],
+}
+
+fn properties() -> Properties {
+    let mut p: Properties = unsafe { zeroed() };
+    p.head.Wnode.BufferSize = size_of::<Properties>() as u32;
+    p.head.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    p.head.Wnode.ClientContext = 1;
+    p.head.BufferSize = 32; // KB
+    p.head.MinimumBuffers = 32;
+    p.head.MaximumBuffers = 128;
+    p.head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | USE_MS_FLUSH_TIMER;
+    p.head.FlushTimer = FLUSH_MS;
+    p.head.LoggerNameOffset = std::mem::offset_of!(Properties, name) as u32;
+    p
+}
+
+fn stop_session(name: &str) {
+    let mut p = properties();
+    unsafe {
+        ControlTraceW(zeroed(), wide_null(name).as_ptr(), &mut p.head, EVENT_TRACE_CONTROL_STOP);
+    }
+}
+
+pub struct FileTrace {
+    session: String,
+    list: Arc<RwLock<WatchList>>,
+    thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    events: Arc<AtomicU64>,
+}
+
+impl FileTrace {
+    /// Needs admin rights; `None` if Windows does not allow it.
+    pub fn start(session: &str, list: WatchList, on_read: OnRead) -> Option<Self> {
+        // One left by a run that ended abruptly keeps the name taken.
+        stop_session(session);
+        let name = wide_null(session);
+        let mut p = properties();
+        unsafe {
+            let mut handle = zeroed();
+            if StartTraceW(&mut handle, name.as_ptr(), &mut p.head) != ERROR_SUCCESS {
+                return None;
+            }
+            let enabled = EnableTraceEx2(
+                handle,
+                &KERNEL_FILE,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_INFORMATION as u8,
+                KEYWORDS,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if enabled != ERROR_SUCCESS {
+                stop_session(session);
+                return None;
+            }
+        }
+        let list = Arc::new(RwLock::new(list));
+        #[cfg(test)]
+        let events = Arc::new(AtomicU64::new(0));
+        let mut listener = Box::new(Listener {
+            list: Arc::clone(&list),
+            drives: drives(),
+            opened: HashMap::new(),
+            on_read,
+            #[cfg(test)]
+            events: Arc::clone(&events),
+        });
+        let (ready, opened) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let mut name = name;
+            let mut log: EVENT_TRACE_LOGFILEW = zeroed();
+            log.LoggerName = name.as_mut_ptr();
+            log.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+            log.Anonymous2.EventRecordCallback = Some(on_event);
+            log.Context = &mut *listener as *mut Listener as *mut c_void;
+            let trace = OpenTraceW(&mut log);
+            let ok = trace.Value != u64::MAX;
+            let _ = ready.send(ok);
+            if ok {
+                // Returns when the session is stopped.
+                ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null());
+                CloseTrace(trace);
+            }
+        });
+        let trace = Self {
+            session: session.to_string(),
+            list,
+            thread: Some(thread),
+            #[cfg(test)]
+            events,
+        };
+        opened.recv().unwrap_or(false).then_some(trace)
+    }
+
+    pub fn watch(&self, list: WatchList) {
+        if *self.list.read().unwrap() != list {
+            *self.list.write().unwrap() = list;
+        }
+    }
+
+    /// The session has ended, for example because another program stopped it.
+    pub fn is_dead(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    #[cfg(test)]
+    fn events(&self) -> u64 {
+        self.events.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for FileTrace {
+    fn drop(&mut self) {
+        stop_session(&self.session);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ResponseMode;
+    use crate::responder::IncidentResponder;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    fn listener(decoy: &str) -> (Listener, mpsc::Receiver<(u32, PathBuf, bool)>) {
+        let (tx, rx) = mpsc::channel();
+        let list = WatchList { decoys: [decoy.to_string()].into(), folders: Vec::new() };
+        let l = Listener {
+            list: Arc::new(RwLock::new(list)),
+            drives: vec![(r"\Device\HarddiskVolume3\".into(), r"C:\".into())],
+            opened: HashMap::new(),
+            on_read: Box::new(move |pid, path, app| tx.send((pid, path.to_path_buf(), app)).unwrap()),
+            events: Arc::default(),
+        };
+        (l, rx)
+    }
+
+    fn create(object: u64, path: &str) -> Vec<u8> {
+        let mut data = vec![0u8; 8];
+        data.extend(object.to_le_bytes());
+        data.extend([0u8; 16]);
+        data.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        data
+    }
+
+    fn read(object: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 16];
+        data.extend(object.to_le_bytes());
+        data.extend([0u8; 24]);
+        data
+    }
+
+    #[test]
+    fn only_a_read_by_the_opener_counts_and_only_once() {
+        let (mut l, rx) = listener(r"c:\ловушка\seed.txt");
+        let target = r"\Device\HarddiskVolume3\Ловушка\Seed.txt";
+        l.event(CREATE, 10, &create(1, target));
+        assert!(rx.try_recv().is_err(), "opening alone is no read");
+        l.event(READ, 11, &read(1));
+        l.event(READ, 10, &read(2));
+        assert!(rx.try_recv().is_err());
+        l.event(READ, 10, &read(1));
+        l.event(READ, 10, &read(1));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(10, PathBuf::from(r"C:\Ловушка\Seed.txt"), false)]);
+        // The address now belongs to a different file.
+        l.event(CREATE, 10, &create(1, target));
+        l.event(CREATE, 10, &create(1, r"\Device\HarddiskVolume3\other.txt"));
+        l.event(READ, 10, &read(1));
+        l.event(READ, 10, &[0; 3]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Which ways of taking a file the trace notices.
+    #[test]
+    #[ignore = "needs admin rights"]
+    fn show_which_reads_are_noticed() {
+        use std::os::windows::process::CommandExt;
+        let dir = std::env::current_exe().unwrap().with_file_name(format!("trace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ways = [
+            ("read", "[void][IO.File]::ReadAllBytes($f)"),
+            ("CopyFile", "[IO.File]::Copy($f, $f + '.copy')"),
+            ("cmd copy", "cmd /c copy $f ($f + '.copy')"),
+            ("mapped", "$m=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($f); [void]$m.CreateViewAccessor().ReadByte(0)"),
+            ("listing only", "[void](Get-Item $f).Length; [void][IO.File]::GetAttributes($f)"),
+        ];
+        let files: Vec<PathBuf> = (0..ways.len()).map(|i| dir.join(format!("{i}.txt"))).collect();
+        for file in &files {
+            std::fs::write(file, vec![7u8; 100_000]).unwrap();
+        }
+        let targets = WatchedTargets { canary_files: files.clone(), ..Default::default() };
+        let list = WatchList::new(&GuardConfig::bare_for_tests(), &targets);
+        let (tx, rx) = mpsc::channel();
+        let trace = FileTrace::start(
+            &format!("VigilFileTraceTest{}", std::process::id()),
+            list,
+            Box::new(move |_, path, _| tx.send(path.to_path_buf()).unwrap()),
+        )
+        .expect("session");
+        let mut noticed = Vec::new();
+        for ((way, script), file) in ways.iter().zip(&files) {
+            let out = std::process::Command::new("powershell.exe")
+                .creation_flags(0x0800_0000)
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("$ErrorActionPreference='Stop'; $f='{}'; {script}", file.display()))
+                .output()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let hit = rx.try_iter().any(|f| f == *file);
+            println!("{way}: ran {}, noticed {hit}", out.status.success());
+            noticed.push(hit);
+        }
+        drop(trace);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(noticed[0] && !noticed[4]);
+    }
+
+    fn files_below(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path());
+        entries.flat_map(|p| if p.is_dir() { files_below(&p) } else { vec![p] }).collect()
+    }
+
+    /// Guards the files in VIGIL_GUARD_DIR for a while, so that an imitation can be run against it.
+    #[test]
+    #[ignore = "needs admin rights and VIGIL_GUARD_DIR; freezes programs that read the files there"]
+    fn guard_a_folder_for_a_while() {
+        let dir = PathBuf::from(std::env::var("VIGIL_GUARD_DIR").unwrap());
+        let mut cfg = GuardConfig::bare_for_tests();
+        cfg.response_mode = ResponseMode::Suspend;
+        cfg.log_file = dir.with_extension("log");
+        let targets = WatchedTargets {
+            canary_files: files_below(&dir),
+            ..Default::default()
+        };
+        let mut r = IncidentResponder::new(None);
+        let list = WatchList::new(&cfg, &targets);
+        let trace = FileTrace::start(
+            "VigilFileTraceTest",
+            list,
+            Box::new(move |pid, path, app| {
+                r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
+            }),
+        )
+        .expect("session");
+        std::fs::write(dir.with_extension("ready"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(40));
+        println!("events: {}", trace.events());
+    }
+
+    /// Watches the real guarded files of this computer without touching any program.
+    #[test]
+    #[ignore = "needs admin rights and VIGIL_CHECK_CONFIG"]
+    fn show_what_the_trace_reports() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let cpu = || unsafe {
+            let mut t = [zeroed(); 4];
+            let [a, b, k, u] = &mut t;
+            GetProcessTimes(GetCurrentProcess(), a, b, k, u);
+            (k.dwLowDateTime as u64 + u.dwLowDateTime as u64) / 10_000
+        };
+        let path = PathBuf::from(std::env::var("VIGIL_CHECK_CONFIG").unwrap());
+        let mut cfg = GuardConfig::load_or_create(&path).unwrap();
+        cfg.response_mode = ResponseMode::Alert;
+        cfg.enable_notifications = false;
+        cfg.log_file = path.with_file_name(format!("trace-{}.log", std::process::id()));
+        // The installed Vigil reads a byte of its guarded files now and then.
+        cfg.user_exclusions.push(r"C:\Program Files\Vigil\Vigil.exe".into());
+        let list = WatchList::new(&cfg, &WatchedTargets::default());
+        let mut r = IncidentResponder::new(None);
+        let looked = Arc::new(AtomicU64::new(0));
+        let (count, log) = (Arc::clone(&looked), cfg.log_file.clone());
+        let trace = FileTrace::start(
+            &format!("VigilFileTraceTest{}", std::process::id()),
+            list,
+            Box::new(move |pid, path, app| {
+                count.fetch_add(1, Ordering::Relaxed);
+                r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
+            }),
+        )
+        .expect("session");
+        let (before, start) = (cpu(), Instant::now());
+        std::thread::sleep(Duration::from_secs(25));
+        let spent = cpu() - before;
+        println!(
+            "events {}, reads of guarded files {}, CPU {spent} ms in {:?}",
+            trace.events(),
+            looked.load(Ordering::Relaxed),
+            start.elapsed()
+        );
+        println!("{}", std::fs::read_to_string(log).unwrap_or_else(|_| "no alarms".into()));
+    }
+}

@@ -1,12 +1,10 @@
 use crate::audit::{cover_files, cover_folders, cover_single_files, AuditSwitch};
-use crate::canary::{
-    clean_win_path, is_browser_secret, is_extension_data, is_sensitive_protected_file, WatchedTargets,
-};
+use crate::canary::{clean_win_path, WatchedTargets};
 use crate::config::GuardConfig;
+use crate::filetrace::WatchList;
 use crate::responder::IncidentResponder;
 use crate::sacl::enable_privilege;
 use crate::state::wide_null;
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::mem::zeroed;
@@ -403,9 +401,7 @@ pub struct KernelAuditWatcher {
     subscription: Option<EventSubscription>,
     switch: AuditSwitch,
     audited: Vec<AuditedDir>,
-    canary_files_lower: HashSet<String>,
-    /// Guarded folders, and whether they belong to a browser.
-    protected_prefixes_lower: Vec<(String, bool)>,
+    list: WatchList,
     render_buf: Vec<u16>,
 }
 
@@ -419,8 +415,7 @@ impl KernelAuditWatcher {
             subscription: None,
             switch: AuditSwitch::open(base_dir),
             audited: Vec::new(),
-            canary_files_lower: HashSet::new(),
-            protected_prefixes_lower: Vec::new(),
+            list: WatchList::default(),
             render_buf: Vec::new(),
         };
         if !is_process_elevated() || !enable_privilege() {
@@ -481,18 +476,7 @@ impl KernelAuditWatcher {
     }
 
     pub fn sync_watched_prefixes(&mut self, cfg: &GuardConfig, targets: &WatchedTargets) {
-        // The files themselves, not all of the folder: other files there may belong to the user.
-        self.canary_files_lower =
-            targets.canary_files.iter().map(|file| file.to_string_lossy().to_lowercase()).collect();
-        self.protected_prefixes_lower = cfg
-            .protected_apps
-            .iter()
-            .filter(|r| r.enabled && r.directory.exists())
-            .map(|r| {
-                let dir = r.directory.to_string_lossy().trim_end_matches('\\').to_lowercase();
-                (format!("{dir}\\"), r.is_browser())
-            })
-            .collect();
+        self.list = WatchList::new(cfg, targets);
 
         if !self.enabled {
             return;
@@ -589,18 +573,7 @@ impl KernelAuditWatcher {
                 continue;
             }
 
-            let is_canary_hit = self.canary_files_lower.contains(&obj_lower);
-
-            let is_protected_hit = !is_canary_hit
-                && self
-                    .protected_prefixes_lower
-                    .iter()
-                    .find(|(prefix, _)| obj_lower.starts_with(prefix))
-                    .is_some_and(|(_, browser)| {
-                        if *browser { is_browser_secret(obj_path) || is_extension_data(obj_path) } else { is_sensitive_protected_file(obj_path) }
-                    });
-
-            if is_canary_hit || is_protected_hit {
+            if let Some(of_app) = self.list.is_app_file(&obj_lower) {
                 let proc_name = extract_event_data(&xml, "ProcessName");
 
                 if responder.evaluate_and_respond(
@@ -609,7 +582,7 @@ impl KernelAuditWatcher {
                     proc_name.as_deref(),
                     obj_path,
                     "KernelAudit4663",
-                    is_protected_hit,
+                    of_app,
                 ) {
                     incidents += 1;
                 }
@@ -742,9 +715,10 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
+        let log = std::fs::read_to_string(&cfg.log_file).unwrap_or_default();
         let _ = std::fs::remove_file(&cfg.log_file);
         assert_eq!(pids, vec![child.id()]);
-        assert_eq!((own_hits, quick, full, first, again), (0, 0, 1, 1, 0));
+        assert_eq!((own_hits, quick, full, first, again), (0, 0, 1, 1, 0), "{log}");
     }
 
     /// Reading the Security log needs admin rights, so this checks the same mechanism on the

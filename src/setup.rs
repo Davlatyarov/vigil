@@ -197,7 +197,8 @@ pub fn create_shortcut(link: &Path, exe: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Files that Vigil keeps in its folder, besides those with a changing ending.
-const OWN_FILES: [&str; 7] = [
+const OWN_FILES: [&str; 8] = [
+    crate::ledger::FILE_NAME,
     "config.toml",
     "incidents.toml",
     "canary_incidents.log",
@@ -235,7 +236,7 @@ pub fn remove_everything(homes_of: impl Fn(PathBuf) -> Homes) -> Vec<String> {
     cfg.decoy_credentials = false;
     cfg.decoy_telegram = false;
     let decoys_dir = cfg.resolved_canary_dir(&dir);
-    if decoys::deploy(&cfg, &homes_of(decoys_dir.clone())).is_err() {
+    if decoys::deploy(&cfg, &homes_of(decoys_dir.clone()), &dir.join(crate::ledger::FILE_NAME)).is_err() {
         problems.push("файлы-ловушки".to_string());
     }
     let _ = fs::remove_dir(&decoys_dir);
@@ -309,10 +310,12 @@ mod tests {
         let homes = |main: PathBuf| Homes {
             main,
             documents: Some(home.join("Documents")),
+            desktop: Some(home.join("Desktop")),
+            downloads: Some(home.join("Downloads")),
             roaming: Some(home.join("Roaming")),
             local: Some(home.join("Local")),
         };
-        for name in ["Documents", "Roaming", "Local"] {
+        for name in ["Documents", "Desktop", "Downloads", "Roaming", "Local"] {
             fs::create_dir_all(home.join(name)).unwrap();
         }
         fs::write(home.join("Documents").join("mine.txt"), "mine").unwrap();
@@ -328,12 +331,12 @@ mod tests {
         };
 
         let mut cfg = GuardConfig::bare_for_tests();
-        cfg.canary_dir = "Backups".into();
+        cfg.canary_dir = home.join("Backups");
         cfg.deploy_documents_baits = true;
         prepare_admin_autostart(&cfg, &dir, None).unwrap();
         fs::rename(dir.join("Vigil.new.exe"), dir.join("Vigil.exe")).unwrap();
         register().unwrap();
-        let decoys = decoys::deploy(&cfg, &homes(dir.join("Backups"))).unwrap();
+        let decoys = decoys::deploy(&cfg, &homes(home.join("Backups")), &dir.join(crate::ledger::FILE_NAME)).unwrap();
         assert!(!decoys.files.is_empty());
         assert!(in_registry() && task_exists() && is_admin_autostart_enabled());
         assert!(start_menu_link().exists());
@@ -349,8 +352,11 @@ mod tests {
         assert!(!start_menu_link().exists());
         assert!(decoys.files.iter().all(|file| !file.exists()));
         assert!(home.join("Documents").join("mine.txt").exists());
-        assert!(!home.join("Documents").join("Wallet_Backups_Vault").exists());
-        assert_eq!(fs::read_dir(home.join("Roaming")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(home.join("Documents")).unwrap().count(), 1);
+        for name in ["Desktop", "Downloads", "Roaming"] {
+            assert_eq!(fs::read_dir(home.join(name)).unwrap().count(), 0);
+        }
+        assert!(!home.join("Backups").exists());
         fs::remove_dir_all(&home).unwrap();
     }
 }

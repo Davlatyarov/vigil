@@ -1,5 +1,6 @@
 use crate::state::wide_null;
 use std::mem::{size_of, zeroed};
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
@@ -16,7 +17,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const LOGO_BGRA: &[u8] = include_bytes!("../assets/logo_128.bgra");
 const LOGO_SIZE: usize = 128;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RectI {
     pub x: i32,
     pub y: i32,
@@ -39,6 +40,12 @@ impl RectI {
         let w = ((self.x + self.w).min(o.x + o.w) - x).max(0);
         let h = ((self.y + self.h).min(o.y + o.h) - y).max(0);
         RectI::new(x, y, w, h)
+    }
+
+    /// The smallest rectangle that holds both.
+    pub fn union(&self, o: &RectI) -> RectI {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        RectI::new(x, y, (self.x + self.w).max(o.x + o.w) - x, (self.y + self.h).max(o.y + o.h) - y)
     }
 
     pub fn to_win_rect(&self) -> RECT {
@@ -163,6 +170,42 @@ pub struct RendererCache {
     pub canvas: Option<OffscreenCanvas>,
     pub fonts: Option<FontBank>,
     pub cached_dpi: u32,
+    pub fade: Option<Fade>,
+}
+
+/// The way from the picture on screen to the next one. Both are drawn once; the frames between
+/// them are only mixed, which is quick enough for every refresh of the screen.
+pub struct Fade {
+    pub from: Vec<u32>,
+    pub to: Vec<u32>,
+    /// What differs between them.
+    pub rect: RectI,
+    /// A part whose new content also moves in from the side, by so many pixels.
+    pub slide: Option<(RectI, f32)>,
+    /// A part whose content scrolls, with the positions of both pictures.
+    pub scroll: Option<(RectI, f32, f32)>,
+    pub since: Instant,
+}
+
+impl Fade {
+    /// `None` if the pictures are the same.
+    pub fn new(from: Vec<u32>, to: Vec<u32>, width: i32) -> Option<Self> {
+        let w = width as usize;
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, None, 0);
+        for (y, (a, b)) in from.chunks_exact(w).zip(to.chunks_exact(w)).enumerate() {
+            if a == b {
+                continue;
+            }
+            let differs = |x: &usize| a[*x] != b[*x];
+            x0 = (0..x0).find(differs).unwrap_or(x0);
+            x1 = (x1..w).rev().find(differs).map_or(x1, |x| x + 1);
+            y0.get_or_insert(y);
+            y1 = y + 1;
+        }
+        let y0 = y0?;
+        let rect = RectI::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+        Some(Self { from, to, rect, slide: None, scroll: None, since: Instant::now() })
+    }
 }
 
 unsafe impl Send for RendererCache {}
@@ -175,6 +218,7 @@ impl RendererCache {
         };
         if need_new_canvas {
             self.canvas = None;
+            self.fade = None;
             self.canvas = OffscreenCanvas::new(hdc, w, h);
         }
         if self.fonts.is_none() || self.cached_dpi != dpi {
@@ -187,6 +231,7 @@ impl RendererCache {
 
     pub fn release_and_trim_ram(&mut self) {
         self.canvas = None;
+        self.fade = None;
         self.fonts = None;
         self.cached_dpi = 0;
         trim_process_working_set();
@@ -215,6 +260,8 @@ pub struct OffscreenCanvas {
     old_bmp: HGDIOBJ,
     pixels_ptr: *mut u32,
     clip: RectI,
+    /// Holds a complete picture of the window.
+    pub is_drawn: bool,
 }
 
 impl OffscreenCanvas {
@@ -259,6 +306,7 @@ impl OffscreenCanvas {
             old_bmp,
             pixels_ptr: bits as *mut u32,
             clip: RectI::new(0, 0, w, h),
+            is_drawn: false,
         })
     }
 
@@ -338,6 +386,25 @@ impl OffscreenCanvas {
         self.fill_round_rect(r, radius, border);
         let inner = RectI::new(r.x + line, r.y + line, r.w - line * 2, r.h - line * 2);
         self.fill_round_rect(inner, radius - line, fill);
+    }
+
+    /// Smooth ring around the middle of `r`, `width` pixels thick and as large as `radius`.
+    pub fn draw_ring(&mut self, r: RectI, radius: f32, width: f32, rgb: u32, alpha: f32) {
+        let c = r.intersect(&self.clip);
+        let (mx, my) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        let stride = self.width;
+        let buf = self.pixels_mut();
+        for y in c.y..c.y + c.h {
+            for x in c.x..c.x + c.w {
+                let (dx, dy) = (x as f32 + 0.5 - mx, y as f32 + 0.5 - my);
+                let off = ((dx * dx + dy * dy).sqrt() - (radius - width / 2.0)).abs();
+                let cover = (width / 2.0 - off + 0.5).clamp(0.0, 1.0) * alpha;
+                if cover > 0.0 {
+                    let i = (y * stride + x) as usize;
+                    buf[i] = alpha_blend_px(buf[i], rgb, (cover * 255.0) as u8);
+                }
+            }
+        }
     }
 
     /// Draws the emblem scaled down by averaging, so small sizes stay smooth.
@@ -420,11 +487,84 @@ impl OffscreenCanvas {
         }
     }
 
-    /// Pixels as 0xAARRGGBB rows, for the window preview test.
-    #[cfg(test)]
+    /// Pixels as 0xAARRGGBB rows.
     pub fn snapshot(&mut self) -> Vec<u32> {
-        unsafe { GdiFlush() };
         self.pixels_mut().to_vec()
+    }
+
+    /// Draws the picture `t` of the way through `fade`, from 0 to 1.
+    pub fn draw_fade(&mut self, fade: &Fade, t: f32) {
+        let stride = self.width as usize;
+        let new = (t.clamp(0.0, 1.0) * 256.0).round() as u32;
+        let r = fade.rect;
+        let slide = fade.slide.filter(|_| new < 256);
+        let buf = self.pixels_mut();
+        for y in r.y as usize..(r.y + r.h) as usize {
+            // What slides is drawn below.
+            let (left, right) = match slide {
+                Some((part, _)) if (part.y..part.y + part.h).contains(&(y as i32)) => (part.x, part.x + part.w),
+                _ => (r.x + r.w, r.x + r.w),
+            };
+            for (x0, x1) in [(r.x, left), (right, r.x + r.w)] {
+                let row = y * stride + x0 as usize..y * stride + x1.max(x0) as usize;
+                let to = &fade.to[row.clone()];
+                mix_row(&mut buf[row.clone()], &fade.from[row], to, to, new, 0);
+            }
+        }
+        if let Some((part, start, end)) = fade.scroll.filter(|_| new < 256) {
+            let position = start + (end - start) * t;
+            let (first, last) = (part.y, part.y + part.h);
+            let span = |y: i32| y as usize * stride + part.x as usize..y as usize * stride + (part.x + part.w) as usize;
+            // Every line that comes into view is in one of the two pictures.
+            let line = |y: i32, in_to: i32, in_from: i32| {
+                let (there, here) = (y + in_to, y + in_from);
+                if (first..last).contains(&there) {
+                    &fade.to[span(there)]
+                } else if (first..last).contains(&here) {
+                    &fade.from[span(here)]
+                } else {
+                    &fade.to[span(y)]
+                }
+            };
+            let (to_shift, from_shift) = (position - end, position - start);
+            let part_of_next = ((to_shift - to_shift.floor()) * 256.0) as u32;
+            let (in_to, in_from) = (to_shift.floor() as i32, from_shift.floor() as i32);
+            for y in first..last {
+                let next = line((y + 1).min(last - 1), in_to, in_from);
+                mix_row(&mut buf[span(y)], line(y, in_to, in_from), next, next, part_of_next, 0);
+            }
+        }
+        let Some((part, distance)) = slide else {
+            return;
+        };
+        // Between two pixels both count, so slow movement does not jump from one to the next.
+        let shift = distance * (1.0 - t);
+        let whole = shift.floor();
+        let second = (new as f32 * (shift - whole)) as u32;
+        let (x0, x1) = (part.x, part.x + part.w);
+        let near = whole as i32;
+        // Columns for which both neighbours lie within the part.
+        let a = (x0 + near + 1).clamp(x0, x1);
+        let b = (x1 + near).clamp(a, x1);
+        for y in part.y as usize..(part.y + part.h) as usize {
+            let line = y * stride;
+            let at = |x: i32| line + x as usize;
+            let empty = fade.to[at(x0)];
+            for x in (x0..a).chain(b..x1) {
+                mix_row(&mut buf[at(x)..=at(x)], &fade.from[at(x)..=at(x)], &[empty], &[empty], new, 0);
+            }
+            if a >= b {
+                continue;
+            }
+            mix_row(
+                &mut buf[at(a)..at(b)],
+                &fade.from[at(a)..at(b)],
+                &fade.to[at(a - near)..at(b - near)],
+                &fade.to[at(a - near - 1)..at(b - near - 1)],
+                new - second,
+                second,
+            );
+        }
     }
 
     pub unsafe fn present(&self, target_dc: HDC) {
@@ -451,6 +591,30 @@ impl Drop for OffscreenCanvas {
             DeleteDC(self.mem_dc);
         }
     }
+}
+
+/// `a` of `new_a` and `b` of `new_b` in 256ths, the rest is `old`. Each colour fits 16 bits, so
+/// the compiler can work on many of them at once.
+fn mix_row(out: &mut [u32], old: &[u32], new_a: &[u32], new_b: &[u32], a: u32, b: u32) {
+    fn bytes(px: &[u32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(px.as_ptr().cast(), px.len() * 4) }
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
+    let (rest, a, b) = ((256 - a - b) as u16, a as u16, b as u16);
+    if b == 0 {
+        for ((out, old), new) in out.iter_mut().zip(bytes(old)).zip(bytes(new_a)) {
+            *out = ((*old as u16 * rest + *new as u16 * a) >> 8) as u8;
+        }
+        return;
+    }
+    for (((out, old), new_a), new_b) in out.iter_mut().zip(bytes(old)).zip(bytes(new_a)).zip(bytes(new_b)) {
+        *out = ((*old as u16 * rest + *new_a as u16 * a + *new_b as u16 * b) >> 8) as u8;
+    }
+}
+
+/// The colour between two others; `t` from 0 to 1.
+pub fn mix(from: u32, to: u32, t: f32) -> u32 {
+    alpha_blend_px(from, to, (t.clamp(0.0, 1.0) * 255.0) as u8) & 0x00FF_FFFF
 }
 
 #[inline]

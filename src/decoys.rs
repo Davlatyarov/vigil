@@ -8,12 +8,13 @@
 use crate::autostart::current_user_sid;
 use crate::canary::clean_win_path;
 use crate::config::GuardConfig;
+use crate::ledger::{self, Ledger};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Name of the main decoy folder up to version 2.0, and what it is called now.
+/// Name of the main decoy folder up to version 2.0, and up to version 2.5.
 pub const OLD_MAIN_DIR: &str = "canary_decoys";
 pub const MAIN_DIR: &str = "Backups";
 
@@ -31,6 +32,10 @@ const OLD_MAIN_FILES: [(&str, u64); 8] = [
 const OLD_DOCUMENT_FILES: [(&str, u64); 2] =
     [("seed_recovery_backup.txt", 85), ("accounts_export.csv", 77)];
 
+/// A made-up profile next to the real ones of a browser.
+const BROWSER_PROFILES: [&str; 2] =
+    [r"Google\Chrome\User Data\Backup Profile", r"Yandex\YandexBrowser\User Data\Backup Profile"];
+
 const BROWSER_DB: &[u8] = include_bytes!("../assets/browser_logins.db");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +50,8 @@ enum Place {
     /// Vigil's own folder.
     Main,
     Documents,
+    Desktop,
+    Downloads,
     /// Folders of programs that thieves look for but hardly anybody still uses. Popular ones
     /// (Exodus, Electrum) are left out: a decoy would get in the way if they are installed later.
     Roaming,
@@ -54,10 +61,16 @@ enum Place {
 struct Decoy {
     group: Group,
     place: Place,
-    /// Folder that belongs to this decoy as a whole; empty for the main folder.
+    /// Folder that belongs to this decoy as a whole, and the file in it, as they were called up to
+    /// version 2.5. The root is empty for the main folder. Content and date depend on these names.
     root: &'static str,
     file: String,
+    /// What the file is called on this computer, and what else it may be called there.
+    name: String,
+    other_names: Vec<String>,
     content: Vec<u8>,
+    /// Bytes of filling after the content: a thief busy with a large decoy gets less far.
+    filling: u64,
     modified: SystemTime,
 }
 
@@ -65,6 +78,8 @@ struct Decoy {
 pub struct Homes {
     pub main: PathBuf,
     pub documents: Option<PathBuf>,
+    pub desktop: Option<PathBuf>,
+    pub downloads: Option<PathBuf>,
     pub roaming: Option<PathBuf>,
     pub local: Option<PathBuf>,
 }
@@ -72,9 +87,14 @@ pub struct Homes {
 impl Homes {
     pub fn of_this_user(main: PathBuf) -> Self {
         let var = |name| std::env::var_os(name).map(PathBuf::from);
+        // Moved into a cloud folder they are missing here. The decoys do not follow: they would be
+        // uploaded and turn up on the user's other computers.
+        let in_home = |name| var("USERPROFILE").map(|home| home.join(name)).filter(|dir| dir.is_dir());
         Self {
             main,
-            documents: var("USERPROFILE").map(|home| home.join("Documents")),
+            documents: in_home("Documents"),
+            desktop: in_home("Desktop"),
+            downloads: in_home("Downloads"),
             roaming: var("APPDATA"),
             local: var("LOCALAPPDATA"),
         }
@@ -84,6 +104,8 @@ impl Homes {
         match place {
             Place::Main => Some(&self.main),
             Place::Documents => self.documents.as_ref(),
+            Place::Desktop => self.desktop.as_ref(),
+            Place::Downloads => self.downloads.as_ref(),
             Place::Roaming => self.roaming.as_ref(),
             Place::Local => self.local.as_ref(),
         }
@@ -95,17 +117,160 @@ impl Homes {
 pub struct Deployed {
     pub files: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
+    pub among_programs: Vec<ProgramFolder>,
+    /// Decoys that somebody has changed. They stay decoys until the user claims them.
+    pub changed: Vec<PathBuf>,
 }
 
-/// Brings the decoys on disk in line with the settings.
-pub fn deploy(cfg: &GuardConfig, homes: &Homes) -> io::Result<Deployed> {
+/// A decoy as it was put there.
+#[derive(Clone)]
+struct Placed {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Placed {
+    fn is_unchanged(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.len() == self.size
+                && meta.modified().is_ok_and(|at| at == self.modified)
+        })
+    }
+}
+
+/// A folder where a program would keep its data, holding only decoys so far.
+#[derive(Clone)]
+pub struct ProgramFolder {
+    root: PathBuf,
+    decoys: Vec<Placed>,
+}
+
+/// Whether the program itself has moved into the folder of this decoy since the last look. It may
+/// read what it finds there, so the decoy counts no more.
+pub fn is_taken_over(folders: &[ProgramFolder], decoy: &Path) -> bool {
+    // Programs may spell the path in capitals of their own.
+    let key = |path: &Path| path.to_string_lossy().to_lowercase();
+    let decoy = key(decoy);
+    folders
+        .iter()
+        .find(|folder| folder.decoys.iter().any(|d| key(&d.path) == decoy))
+        .is_some_and(|folder| !only_ours(&folder.root, &folder.decoys, &|_| true))
+}
+
+/// Brings the decoys on disk in line with the settings. `ledger_file` remembers where they are.
+pub fn deploy(cfg: &GuardConfig, homes: &Homes, ledger_file: &Path) -> io::Result<Deployed> {
     let seed = current_user_sid().unwrap_or_default();
-    deploy_seeded(cfg, homes, &seed)
+    ledger::with(ledger_file, |ledger| deploy_with(cfg, homes, &seed, ledger))
 }
 
-fn deploy_seeded(cfg: &GuardConfig, homes: &Homes, seed: &str) -> io::Result<Deployed> {
+/// What the user says about a changed decoy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    /// It is the user's file: it gets another name, and a new decoy takes its place.
+    MineRename,
+    /// It is the user's file and stays as it is; a new decoy goes next to it.
+    MineKeep,
+    /// It is not: the file goes to the recycle bin and the decoy comes back.
+    Restore,
+}
+
+/// Carries out the answer; the decoys have to be deployed again afterwards. Returns where the
+/// user's file is now.
+pub fn answer(ledger_file: &Path, path: &Path, answer: Answer) -> io::Result<Option<PathBuf>> {
+    ledger::with(ledger_file, |ledger| {
+        if !ledger.is_placed(path) || !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let now_at = match answer {
+            Answer::MineRename => {
+                let free = free_name(path);
+                rename_only(path, &free)?;
+                Some(free)
+            }
+            Answer::MineKeep => {
+                ledger.keep(path);
+                Some(path.to_path_buf())
+            }
+            Answer::Restore => {
+                recycle(path)?;
+                None
+            }
+        };
+        ledger.forget(path);
+        Ok(now_at)
+    })
+}
+
+/// `notes.txt` becomes `notes (мой).txt`.
+fn free_name(path: &Path) -> PathBuf {
+    let part = |part: Option<&std::ffi::OsStr>| part.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, extension) = (part(path.file_stem()), part(path.extension()));
+    let dot = if extension.is_empty() { "" } else { "." };
+    (1..)
+        .map(|n| if n == 1 { "мой".to_string() } else { format!("мой {n}") })
+        .map(|mark| path.with_file_name(format!("{stem} ({mark}){dot}{extension}")))
+        .find(|new| fs::symlink_metadata(new).is_err())
+        .unwrap()
+}
+
+/// Unlike `fs::rename`, fails if there is a file with the new name.
+fn rename_only(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| crate::state::wide_null(&path.to_string_lossy());
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn recycle(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    // A list of files, so it ends with two zeros.
+    let mut from = crate::state::wide_null(&path.to_string_lossy());
+    from.push(0);
+    let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    operation.wFunc = FO_DELETE;
+    operation.pFrom = from.as_ptr();
+    operation.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as _;
+    let failed = unsafe { SHFileOperationW(&mut operation) } != 0 || operation.fAnyOperationsAborted != 0;
+    if failed || fs::symlink_metadata(path).is_ok() {
+        return Err(io::Error::other("файл не удалось убрать в корзину"));
+    }
+    Ok(())
+}
+
+fn deploy_with(cfg: &GuardConfig, homes: &Homes, seed: &str, ledger: &mut Ledger) -> io::Result<Deployed> {
     remove_old_decoys(homes);
-    let decoys = all_decoys(seed);
+    let mut decoys = all_decoys(seed);
+    // Places where the user keeps a file are left; if there is another name, the decoy takes it.
+    decoys.retain_mut(|decoy| {
+        let Some(home) = homes.get(decoy.place) else {
+            return true;
+        };
+        let roots = root_names(seed, decoy.place, decoy.root);
+        let is_kept =
+            |name: &String| roots.iter().any(|root| ledger.is_kept(&clean_win_path(&home.join(root).join(name))));
+        while is_kept(&decoy.name) {
+            if decoy.other_names.is_empty() {
+                return false;
+            }
+            decoy.name = decoy.other_names.remove(0);
+        }
+        true
+    });
+    // Everywhere the same names, up to version 2.5.
+    for decoy in &decoys {
+        if let Some(home) = homes.get(decoy.place) {
+            let root = home.join(decoy.root);
+            if decoy.name != decoy.file || !root_names(seed, decoy.place, decoy.root).iter().any(|n| n == decoy.root) {
+                remove_if_ours(&decoy.formerly_in(&root), &root);
+            }
+        }
+    }
     let mut deployed = Deployed::default();
 
     let mut roots: Vec<(Place, &str)> = decoys.iter().map(|d| (d.place, d.root)).collect();
@@ -114,61 +279,123 @@ fn deploy_seeded(cfg: &GuardConfig, homes: &Homes, seed: &str) -> io::Result<Dep
         let Some(home) = homes.get(place) else {
             continue;
         };
-        let root = if root_name.is_empty() { home.clone() } else { home.join(root_name) };
         let here: Vec<&Decoy> =
             decoys.iter().filter(|d| d.place == place && d.root == root_name).collect();
+        let roots: Vec<PathBuf> = root_names(seed, place, root_name)
+            .iter()
+            .map(|name| if name.is_empty() { home.clone() } else { home.join(name) })
+            .collect();
+        let Some(root) = choose_root(&roots, &here, ledger) else {
+            continue; // The user has folders with all of these names.
+        };
         let place_on = match place {
             Place::Main => true,
-            Place::Documents => cfg.deploy_documents_baits,
+            Place::Documents | Place::Desktop | Place::Downloads => cfg.deploy_documents_baits,
             Place::Roaming | Place::Local => cfg.decoys_among_programs,
         };
+        // Only where the browser is there and its rule lets it into its own folders.
+        let place_on = place_on
+            && (!BROWSER_PROFILES.contains(&root_name)
+                || cfg.protected_apps.iter().any(|rule| {
+                    rule.enabled && rule.is_browser() && rule.directory.is_dir()
+                        && root.parent().is_some_and(|dir| clean_win_path(dir) == clean_win_path(&rule.directory))
+                }));
         // The program itself may have moved in since: then the folder is its own again.
-        let taken = matches!(place, Place::Roaming | Place::Local) && !only_ours(&root, &here);
+        let taken = matches!(place, Place::Roaming | Place::Local) && !only_ours(
+                &root,
+                &here.iter().map(|d| d.placed_in(&root)).collect::<Vec<_>>(),
+                &|path| ledger.is_placed(&clean_win_path(path)),
+            );
 
-        let mut any = false;
+        let is_new = fs::symlink_metadata(&root).is_err();
+        let mut placed = Vec::new();
         for decoy in here {
-            let path = root.join(&decoy.file);
+            let path = root.join(&decoy.name);
             let group_on = match decoy.group {
                 Group::Wallet => cfg.decoy_wallets,
                 Group::Credentials => cfg.decoy_credentials,
                 Group::Telegram => cfg.decoy_telegram,
             };
             if !(place_on && group_on) || taken {
-                remove_if_ours(&path, decoy, &root);
+                remove_if_ours(&decoy.placed_in(&root), &root);
+                ledger.forget(&clean_win_path(&path));
                 continue;
             }
-            if !is_ours(&path, decoy) {
-                if path.exists() && place != Place::Main {
-                    continue; // Not ours, or changed by somebody.
+            let known = clean_win_path(&path);
+            // Put there by a version with other content.
+            if !decoy.placed_in(&root).is_unchanged() && ledger.is_as_placed(&known) {
+                let _ = fs::remove_file(&path);
+            }
+            let mut changed = false;
+            if !decoy.placed_in(&root).is_unchanged() {
+                changed = fs::symlink_metadata(&path).is_ok();
+                if changed && !ledger.is_placed(&known) {
+                    continue; // Was there before us: the user keeps something there.
                 }
-                let written = write_decoy(&path, decoy);
-                if place == Place::Main {
-                    written?;
-                } else if written.is_err() {
-                    continue;
+                if !changed {
+                    let written = write_decoy(&path, decoy);
+                    if place == Place::Main {
+                        written?;
+                    } else if written.is_err() {
+                        continue;
+                    }
                 }
             }
-            deployed.files.push(clean_win_path(&path));
-            any = true;
+            // After writing, because only now the whole path exists.
+            let path = clean_win_path(&path);
+            if changed {
+                deployed.changed.push(path.clone());
+            } else {
+                let Placed { size, modified, .. } = decoy.placed_in(&root);
+                ledger.put(&path, size, modified);
+            }
+            deployed.files.push(path.clone());
+            placed.push(Placed { path, ..decoy.placed_in(&root) });
         }
-        if any {
-            deployed.dirs.push(clean_win_path(&root));
+        if !placed.is_empty() {
+            if is_new && matches!(place, Place::Documents | Place::Desktop | Place::Downloads) {
+                hide(&root);
+            }
+            let root = clean_win_path(&root);
+            deployed.dirs.push(root.clone());
+            if matches!(place, Place::Roaming | Place::Local) {
+                deployed.among_programs.push(ProgramFolder { root, decoys: placed });
+            }
         }
     }
     Ok(deployed)
 }
 
-fn is_ours(path: &Path, decoy: &Decoy) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_file()
-            && meta.len() == decoy.content.len() as u64
-            && meta.modified().is_ok_and(|at| at == decoy.modified)
-    })
+impl Decoy {
+    fn placed_in(&self, root: &Path) -> Placed {
+        Placed { path: root.join(&self.name), size: self.content.len() as u64 + self.filling, modified: self.modified }
+    }
+
+    /// The same under its name up to version 2.5.
+    fn formerly_in(&self, root: &Path) -> Placed {
+        Placed { path: root.join(&self.file), ..self.placed_in(root) }
+    }
 }
 
-/// Whether `root` is missing or holds nothing but our decoys.
-fn only_ours(root: &Path, decoys: &[&Decoy]) -> bool {
-    fn check(dir: &Path, root: &Path, decoys: &[&Decoy]) -> bool {
+/// The folder that already has decoys of ours, or else the first name that is still free. A folder
+/// the user made is never used, whatever it is called.
+fn choose_root(roots: &[PathBuf], decoys: &[&Decoy], ledger: &Ledger) -> Option<PathBuf> {
+    if let [only] = roots {
+        return Some(only.clone());
+    }
+    let has_ours = |root: &&PathBuf| {
+        decoys.iter().map(|d| d.placed_in(root)).any(|d| {
+            d.is_unchanged() || ledger.is_placed(&clean_win_path(&d.path)) && fs::symlink_metadata(&d.path).is_ok()
+        })
+    };
+    let is_free = |root: &&PathBuf| fs::symlink_metadata(root).is_err();
+    roots.iter().find(has_ours).or_else(|| roots.iter().find(is_free)).cloned()
+}
+
+/// Whether `root` is missing or holds nothing but our decoys, changed ones included if `was_ours`
+/// knows them.
+fn only_ours(root: &Path, decoys: &[Placed], was_ours: &dyn Fn(&Path) -> bool) -> bool {
+    fn check(dir: &Path, decoys: &[Placed], was_ours: &dyn Fn(&Path) -> bool) -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
         };
@@ -180,8 +407,8 @@ fn only_ours(root: &Path, decoys: &[&Decoy]) -> bool {
             };
             let path = entry.path();
             let fine = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => check(&path, root, decoys),
-                Ok(_) => decoys.iter().any(|d| root.join(&d.file) == path && is_ours(&path, d)),
+                Ok(kind) if kind.is_dir() => check(&path, decoys, was_ours),
+                Ok(_) => decoys.iter().any(|d| d.path == path && (d.is_unchanged() || was_ours(&path))),
                 Err(_) => false,
             };
             if !fine {
@@ -191,25 +418,73 @@ fn only_ours(root: &Path, decoys: &[&Decoy]) -> bool {
         // We leave no empty folders behind, so an empty one is somebody else's.
         !empty
     }
-    fs::symlink_metadata(root).is_err() || check(root, root, decoys)
+    fs::symlink_metadata(root).is_err() || check(root, decoys, was_ours)
+}
+
+/// Out of the user's way. Programs that search folders find it all the same.
+pub fn hide(dir: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    unsafe {
+        SetFileAttributesW(crate::state::wide_null(&dir.to_string_lossy()).as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+    }
+}
+
+/// Where the main decoys went up to version 2.5.
+pub fn former_main_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(MAIN_DIR)
+}
+
+/// Where the main decoys go: into the user's own folder, where thieves look.
+pub fn default_main_dir() -> PathBuf {
+    let seed = current_user_sid().unwrap_or_default();
+    let former = former_main_dir();
+    let roots: Vec<PathBuf> = MAIN_NAMES.some(&seed, "main folder", 4).iter().map(|n| former.with_file_name(n)).collect();
+    let decoys = all_decoys(&seed);
+    let main: Vec<&Decoy> = decoys.iter().filter(|d| d.place == Place::Main).collect();
+    choose_root(&roots, &main, &Ledger::default()).unwrap_or(former)
+}
+
+/// Takes the main decoys out of a folder that is no longer used for them.
+pub fn withdraw_main(dir: &Path) {
+    let seed = current_user_sid().unwrap_or_default();
+    for decoy in all_decoys(&seed).iter().filter(|d| d.place == Place::Main) {
+        remove_if_ours(&decoy.placed_in(dir), dir);
+        remove_if_ours(&decoy.formerly_in(dir), dir);
+    }
 }
 
 fn write_decoy(path: &Path, decoy: &Decoy) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::symlink_metadata(path).is_ok() {
-        fs::remove_file(path)?;
-    }
-    // Never writes through an existing file or link: Vigil may run as administrator.
+    // Never touches an existing file or link: it may be the user's, and Vigil may run as administrator.
     let mut file = File::options().write(true).create_new(true).open(path)?;
-    file.write_all(&decoy.content)?;
-    file.set_modified(decoy.modified)
+    let done = write_filled(&mut file, decoy).and_then(|()| file.set_modified(decoy.modified));
+    if done.is_err() {
+        // Half a decoy would later pass for a file of the user.
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    done
 }
 
-fn remove_if_ours(path: &Path, decoy: &Decoy, root: &Path) {
-    if is_ours(path, decoy) && fs::remove_file(path).is_ok() {
-        remove_empty_dirs(path, root);
+fn write_filled(file: &mut File, decoy: &Decoy) -> io::Result<()> {
+    file.write_all(&decoy.content)?;
+    let mut left = decoy.filling;
+    if left > 0 {
+        let block = Random::new(&decoy.file, "filling").bytes(1 << 16);
+        while left > 0 {
+            let part = left.min(block.len() as u64);
+            file.write_all(&block[..part as usize])?;
+            left -= part;
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_ours(decoy: &Placed, root: &Path) {
+    if decoy.is_unchanged() && fs::remove_file(&decoy.path).is_ok() {
+        remove_empty_dirs(&decoy.path, root);
     }
 }
 
@@ -248,11 +523,116 @@ pub fn category(path: &Path) -> &'static str {
         "Ловушка: Telegram"
     } else if lower.contains(r"\user data\") {
         "Ловушка: пароли браузера"
-    } else if [r"\passwords\", "accounts_export"].iter().any(|part| lower.contains(part)) {
+    } else if CREDENTIAL_WORDS.iter().any(|word| lower.rsplit('\\').next().unwrap_or("").contains(word)) {
         "Ловушка: пароли и токены"
     } else {
         "Ловушка: криптокошелёк"
     }
+}
+
+// ============================================================================
+// NAMES
+// ============================================================================
+
+/// Names put together from two parts, a different one on every computer. Known names would let a
+/// thief step around the decoys. All of them have to attract one, so they stay close to what
+/// people really call such files.
+struct Names(&'static [&'static str], &'static [&'static str]);
+
+const YEARS: &[&str] = &["", " 2021", " 2022", " 2023", " 2024", " 2025", " old", "_old", " copy", " (1)"];
+const TAILS: &[&str] =
+    &["", " backup", "_backup", " old", "_old", " copy", " 2022", " 2023", " 2024", "_export", " new", "-1"];
+
+const MAIN_NAMES: Names = Names(
+    &["Backup", "Old laptop", "Old PC", "Private", "Important", "Crypto", "Archive", "Personal", "USB", "Flash drive", "Safe", "Phone backup"],
+    YEARS,
+);
+/// All come before `Default`: thieves mostly go through the folders in the order Windows lists
+/// them. None is a folder that browsers make themselves.
+const PROFILE_NAMES: Names = Names(
+    &["Backup", "Archive", "Copy", "Account", "Browser", "Auto Backup", "Clone", "Business"],
+    &[" Profile 1", " Profile 2", " Profile 3", " Default", " Data", " User", " 2023", " 2024", " 2025"],
+);
+
+/// Files whose names say that there are passwords in them; no wallet decoy is called so.
+const CREDENTIAL_WORDS: [&str; 5] = ["pass", "login", "account", "token", ".env"];
+const PASSWORD_FILES: Names =
+    Names(&["pass list", "logins", "my accounts", "my passwords", "saved logins", "web accounts", "all passwords"], TAILS);
+
+impl Names {
+    fn pick(&self, seed: &str, label: &str) -> String {
+        self.some(seed, label, 1).remove(0)
+    }
+
+    fn some(&self, seed: &str, label: &str, count: usize) -> Vec<String> {
+        let mut r = Random::new(seed, &format!("name of {label}"));
+        let mut names = Vec::new();
+        while names.len() < count {
+            let name = format!("{}{}", self.0[r.below(self.0.len())], self.1[r.below(self.1.len())]);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|first| name.strip_prefix(first).is_some_and(|rest| self.1.contains(&rest)))
+    }
+}
+
+/// Whether a profile folder of a browser has a name that we give to made-up ones.
+pub fn is_profile_name(name: &str) -> bool {
+    PROFILE_NAMES.contains(name) || name == "Backup Profile"
+}
+
+/// What a folder of decoys may be called on this computer, the best name first.
+fn root_names(seed: &str, place: Place, root: &str) -> Vec<String> {
+    let names = match place {
+        Place::Documents => Names(&["Crypto", "Wallet", "Seeds", "Keys", "Finance", "Private", "Investments", "Coins"], YEARS),
+        Place::Desktop => Names(&["Crypto", "Keys", "My wallets", "Important", "Private", "Access", "Money", "Coins"], YEARS),
+        Place::Downloads => Names(&["Ledger", "Trezor", "MetaMask", "Wallet", "Keystore", "Phantom", "Crypto"], TAILS),
+        Place::Local if BROWSER_PROFILES.contains(&root) => {
+            let dir = Path::new(root).parent().unwrap_or(Path::new(""));
+            return vec![dir.join(PROFILE_NAMES.pick(seed, root)).to_string_lossy().into_owned()];
+        }
+        // The names of real programs are what thieves look for.
+        Place::Main | Place::Roaming | Place::Local => return vec![root.to_string()],
+    };
+    names.some(seed, root, 4)
+}
+
+/// What a decoy is called on this computer, and further names in case the user keeps a file there.
+fn file_names(seed: &str, place: Place, root: &str, file: &str) -> Vec<String> {
+    let phrases = |first| Names(first, TAILS);
+    let names = match (place, file.rsplit('\\').next().unwrap_or(file)) {
+        (Place::Main | Place::Documents | Place::Desktop | Place::Downloads, name) => match name {
+            "metamask_keystore.json" => phrases(&["metamask", "wallet", "eth wallet", "keystore", "ethereum", "eth key"]),
+            "exodus_seed.txt" => phrases(&["exodus", "exodus wallet", "exodus phrase", "exodus words", "my exodus"]),
+            "recovery_phrase.txt" => phrases(&["ledger", "ledger seed", "seed words", "recovery words", "12 words", "ledger phrase"]),
+            "seed_recovery_backup.txt" => phrases(&["metamask", "phantom", "seed", "wallet phrase", "secret phrase", "metamask seed"]),
+            "seed phrase.txt" => phrases(&["seed", "trust wallet", "tonkeeper", "wallet", "mnemonic", "wallet seed"]),
+            "session_tokens.txt" => phrases(&["tokens", "api tokens", "github token", "discord token", "access tokens"]),
+            "production.env" => phrases(&["prod", "server", "backend", "api", "deploy"]),
+            "passwords.csv" | "passwords.txt" | "accounts_export.csv" | "chrome_passwords.csv" => PASSWORD_FILES,
+            _ => return vec![file.to_string()],
+        },
+        _ => return vec![file.to_string()],
+    };
+    let (_, extension) = file.rsplit_once('.').unwrap_or((file, "txt"));
+    let names = names.some(seed, &format!("{place:?}/{root}/{file}"), 4);
+    let mut names: Vec<String> = names.iter().map(|name| format!("{name}.{extension}")).collect();
+    let Some((folder, _)) = file.rsplit_once('\\') else {
+        return names;
+    };
+    let folders = if folder == "Wallets" {
+        Names(&["Crypto", "Wallet", "My wallets", "Coins", "Crypto wallets", "Keys", "Cold wallet"], YEARS)
+    } else {
+        Names(&["Logins", "Accounts", "Access", "Web accounts", "Sites", "Work"], YEARS)
+    };
+    let folder = folders.pick(seed, folder);
+    names.iter_mut().for_each(|name| *name = format!(r"{folder}\{name}"));
+    names
 }
 
 // ============================================================================
@@ -403,10 +783,13 @@ fn all_decoys(seed: &str) -> Vec<Decoy> {
     use Place::*;
     let owner = owner(seed);
     let mut list = Vec::new();
+    let mut fillings: Vec<(&str, &str, u64)> = Vec::new();
     let mut add = |group, place, root: &'static str, file: &str, make: &dyn Fn(&mut Random) -> Vec<u8>| {
         let mut r = Random::new(seed, &format!("{root}/{file}"));
         let (modified, content) = (r.date(), make(&mut r));
-        list.push(Decoy { group, place, root, file: file.to_string(), content, modified });
+        let mut other_names = file_names(seed, place, root, file);
+        let name = other_names.remove(0);
+        list.push(Decoy { group, place, root, file: file.to_string(), name, other_names, content, filling: 0, modified });
     };
 
     add(Wallet, Main, "", r"Wallets\metamask_keystore.json", &|r| {
@@ -453,6 +836,22 @@ fn all_decoys(seed: &str) -> Vec<Decoy> {
             .into_bytes()
     });
 
+    add(Wallet, Desktop, "Wallets", "seed phrase.txt", &|r| {
+        format!("Trust Wallet\r\n{}\r\n\r\nTonkeeper\r\n{}\r\n", r.phrase(), r.phrase()).into_bytes()
+    });
+    add(Credentials, Desktop, "Wallets", "passwords.txt", &|r| {
+        ["gmail", "binance", "steam", "discord"]
+            .map(|site| format!("{site}  {owner}@gmail.com  {}\r\n", r.text(ALNUM, 14)))
+            .concat()
+            .into_bytes()
+    });
+    add(Wallet, Downloads, "Ledger Backup", "recovery_phrase.txt", &|r| {
+        format!("Ledger Nano\r\n{}\r\n", r.phrase()).into_bytes()
+    });
+    add(Credentials, Downloads, "Ledger Backup", "chrome_passwords.csv", &|r| {
+        password_table(r, &owner, &["accounts.google.com", "www.okx.com", "www.facebook.com", "vk.com"]).into_bytes()
+    });
+
     let address = Random::new(seed, "ethereum address").text(HEX, 40);
     let name = format!(r"keystore\UTC--2024-05-17T18-42-09.417203600Z--{address}");
     add(Wallet, Roaming, "Ethereum", &name, &|r| keystore(r, &address).into_bytes());
@@ -475,6 +874,19 @@ fn all_decoys(seed: &str) -> Vec<Decoy> {
         add(Credentials, Local, root, &format!(r"{base}\Local State"), &local_state);
         add(Credentials, Local, root, &format!(r"{base}\Default\Login Data"), &|r| browser_logins(r, &owner));
     }
+
+    for root in BROWSER_PROFILES {
+        let passwords = if root.starts_with("Yandex") { "Ya Passman Data" } else { "Login Data" };
+        for (file, megabytes) in [(passwords, 6), (r"Network\Cookies", 12), ("Web Data", 6)] {
+            add(Credentials, Local, root, file, &|r| browser_logins(r, &owner));
+            fillings.push((root, file, megabytes << 20));
+        }
+    }
+    for (root, file, bytes) in fillings {
+        for decoy in list.iter_mut().filter(|d| d.root == root && d.file == file) {
+            decoy.filling = bytes;
+        }
+    }
     list
 }
 
@@ -494,6 +906,8 @@ mod tests {
         let homes = Homes {
             main: base.join(MAIN_DIR),
             documents: home("Documents"),
+            desktop: home("Desktop"),
+            downloads: home("Downloads"),
             roaming: home("Roaming"),
             local: home("Local"),
         };
@@ -508,7 +922,7 @@ mod tests {
         for ((x, y), z) in a.iter().zip(&again).zip(&other) {
             assert!(x.content == y.content && x.modified == y.modified && x.file == y.file);
             assert_ne!(x.content, z.content, "{}", x.file);
-            let text = format!("{}/{}/{}", x.root, x.file, String::from_utf8_lossy(&x.content));
+            let text = format!("{}/{}/{}/{}", x.root, x.file, x.name, String::from_utf8_lossy(&x.content));
             let text = text.to_lowercase();
             for word in ["canary", "decoy", "tripwire", "synthetic", "honey", "placeholder", "vigil"] {
                 assert!(!text.contains(word), "{word} in {}", x.file);
@@ -518,13 +932,184 @@ mod tests {
         assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
     }
 
+    /// As if Vigil had never been here before.
+    fn deploy_seeded(cfg: &GuardConfig, homes: &Homes, seed: &str) -> io::Result<Deployed> {
+        deploy_with(cfg, homes, seed, &mut Ledger::default())
+    }
+
+    #[test]
+    fn a_changed_decoy_stays_one_until_the_user_claims_it() {
+        let (base, homes, cfg) = setup("changed");
+        let file = base.join(ledger::FILE_NAME);
+        let deploy = || deploy(&cfg, &homes, &file).unwrap();
+        let first = deploy();
+        assert!(first.changed.is_empty() && file.exists());
+
+        // All of them at once, as a thief would do it: by a byte, or only by the date.
+        for (i, path) in first.files.iter().enumerate() {
+            let mut f = File::options().append(true).open(path).unwrap();
+            if i % 2 == 0 {
+                f.write_all(b"x").unwrap();
+            } else {
+                f.set_modified(SystemTime::now()).unwrap();
+            }
+        }
+        let second = deploy();
+        assert_eq!(second.files, first.files);
+        assert_eq!((second.changed.len(), &second.dirs), (first.files.len(), &first.dirs));
+        let in_program = first.files.iter().find(|f| f.ends_with(r"Zcash\wallet.dat")).unwrap();
+        assert!(!is_taken_over(&second.among_programs, in_program));
+
+        let desktop = homes.desktop.clone().unwrap();
+        let mut ours = second.changed.iter().filter(|f| f.starts_with(&desktop));
+        let (a, b) = (ours.next().unwrap().clone(), ours.next().unwrap().clone());
+        let text = fs::read(&a).unwrap();
+        // Claimed with a new name: it moves, and the decoy is back in its old place.
+        let moved = answer(&file, &a, Answer::MineRename).unwrap().unwrap();
+        assert!(moved.to_string_lossy().contains(" (мой)."), "{moved:?}");
+        assert_eq!(fs::read(&moved).unwrap(), text);
+        let third = deploy();
+        assert!(third.files.contains(&a) && !third.changed.contains(&a) && !third.files.contains(&moved));
+        assert_ne!(fs::read(&a).unwrap(), text);
+
+        // Claimed without one: it stays, is not watched, and a decoy stands next to it.
+        let text = fs::read(&b).unwrap();
+        assert_eq!(answer(&file, &b, Answer::MineKeep).unwrap(), Some(b.clone()));
+        let fourth = deploy();
+        assert!(!fourth.files.contains(&b) && !fourth.changed.contains(&b));
+        assert_eq!(fourth.files.len(), first.files.len());
+        assert_eq!(fs::read(&b).unwrap(), text);
+        assert_eq!(deploy().files, fourth.files);
+
+        // Only what is a changed decoy can be answered for.
+        assert!(answer(&file, &moved, Answer::Restore).is_err() && moved.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_decoy_with_older_content_is_replaced_without_asking() {
+        let (base, homes, cfg) = setup("update");
+        let path = main_decoy(&homes, "A", "exodus_seed.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "of an earlier version").unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(1_710_000_000);
+        File::options().append(true).open(&path).unwrap().set_modified(at).unwrap();
+        let mut ledger = Ledger::default();
+        ledger.put(&clean_win_path(&path), 21, at);
+        let deployed = deploy_with(&cfg, &homes, "A", &mut ledger).unwrap();
+        assert!(deployed.changed.is_empty() && deployed.files.contains(&path));
+        assert_ne!(fs::read(&path).unwrap(), b"of an earlier version");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    #[ignore = "puts one small file into the recycle bin"]
+    fn a_changed_decoy_can_be_put_back() {
+        let (base, homes, cfg) = setup("back");
+        let file = base.join(ledger::FILE_NAME);
+        let path = deploy(&cfg, &homes, &file).unwrap().files[0].clone();
+        let before = fs::read(&path).unwrap();
+        fs::write(&path, "x").unwrap();
+        assert_eq!(answer(&file, &path, Answer::Restore).unwrap(), None);
+        assert!(!path.exists());
+        assert!(deploy(&cfg, &homes, &file).unwrap().changed.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn main_decoy(homes: &Homes, seed: &str, former: &str) -> PathBuf {
+        let decoys = all_decoys(seed);
+        let decoy = decoys.iter().find(|d| d.place == Place::Main && d.file.ends_with(&format!(r"\{former}")));
+        homes.main.join(&decoy.unwrap().name)
+    }
+
+    #[test]
+    fn names_differ_between_computers_and_fit_their_content() {
+        let mut desktops = std::collections::HashSet::new();
+        let personal = [Place::Main, Place::Documents, Place::Desktop, Place::Downloads];
+        for i in 0..300 {
+            let seed = format!("S-1-5-21-{i}");
+            let mut paths = std::collections::HashSet::new();
+            for decoy in all_decoys(&seed) {
+                let roots = root_names(&seed, decoy.place, decoy.root);
+                assert_eq!(roots, root_names(&seed, decoy.place, decoy.root));
+                let path = Path::new(r"C:\x").join(&roots[0]).join(&decoy.name);
+                assert!(paths.insert((decoy.place as u8, path.to_string_lossy().to_lowercase())), "twice: {path:?}");
+                if personal.contains(&decoy.place) && decoy.group != Group::Telegram {
+                    assert_ne!(decoy.name, decoy.file);
+                    assert!(decoy.place == Place::Main || !roots.iter().any(|name| name == decoy.root));
+                }
+                let expected = match decoy.group {
+                    Group::Wallet => "Ловушка: криптокошелёк",
+                    Group::Telegram => "Ловушка: Telegram",
+                    Group::Credentials if decoy.place == Place::Local => "Ловушка: пароли браузера",
+                    Group::Credentials => "Ловушка: пароли и токены",
+                };
+                assert_eq!(category(&path), expected, "{path:?}");
+                if BROWSER_PROFILES.contains(&decoy.root) {
+                    let name = Path::new(&roots[0]).file_name().unwrap().to_string_lossy().into_owned();
+                    assert!(is_profile_name(&name) && *name < *"Default", "{name}");
+                }
+                if decoy.place == Place::Desktop {
+                    desktops.insert(roots[0].clone());
+                }
+            }
+        }
+        assert!(desktops.len() > 50, "{}", desktops.len());
+        assert!(["Default", "Profile 1", "Guest Profile", "BrowserMetrics"].iter().all(|n| !is_profile_name(n)));
+    }
+
+    #[test]
+    fn names_used_everywhere_before_are_given_up() {
+        let (base, homes, cfg) = setup("renamed");
+        let mut old = Vec::new();
+        for decoy in all_decoys("A").iter().filter(|d| !matches!(d.place, Place::Roaming | Place::Local)) {
+            let path = homes.get(decoy.place).unwrap().join(decoy.root).join(&decoy.file);
+            let same = Decoy { content: decoy.content.clone(), file: decoy.file.clone(), name: decoy.name.clone(), other_names: Vec::new(), ..*decoy };
+            write_decoy(&path, &same).unwrap();
+            old.push((decoy.group, path));
+        }
+        let mine = homes.desktop.clone().unwrap().join(r"Wallets\mine.txt");
+        fs::write(&mine, "the user's own").unwrap();
+        let deployed = deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert!(old.iter().all(|(group, path)| path.exists() == (*group == Group::Telegram)));
+        assert!(mine.exists() && !homes.downloads.as_ref().unwrap().join("Ledger Backup").exists());
+        assert!(deployed.files.iter().all(|file| file.exists()));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_user_already_has_is_not_used() {
+        let (base, homes, mut cfg) = setup("taken");
+        let desktop = homes.desktop.clone().unwrap();
+        let names = root_names("A", Place::Desktop, "Wallets");
+        fs::create_dir_all(desktop.join(&names[0])).unwrap();
+        fs::write(desktop.join(&names[0]).join("mine.txt"), "the user's own").unwrap();
+        let on_desktop = |d: &Deployed| d.dirs.iter().filter(|dir| dir.starts_with(&desktop)).cloned().collect::<Vec<_>>();
+        let first = deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert_eq!(on_desktop(&first), [desktop.join(&names[1])]);
+        // Even if the first name becomes free, the decoys stay where they are and none is lost.
+        fs::remove_dir_all(desktop.join(&names[0])).unwrap();
+        assert_eq!(deploy_seeded(&cfg, &homes, "A").unwrap().files, first.files);
+        cfg.deploy_documents_baits = false;
+        deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert_eq!(fs::read_dir(&desktop).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn decoys_come_and_go_with_the_settings() {
         let (base, homes, mut cfg) = setup("decoys");
         let first = deploy_seeded(&cfg, &homes, "A").unwrap();
-        assert_eq!(first.files.len(), all_decoys("A").len());
+        let elsewhere = |d: &&Decoy| !BROWSER_PROFILES.contains(&d.root);
+        assert_eq!(first.files.len(), all_decoys("A").iter().filter(elsewhere).count());
         assert!(first.files.iter().all(|file| file.is_file()));
-        assert_eq!(first.dirs.len(), 9);
+        assert_eq!(first.dirs.len(), 11);
+        for home in [&homes.documents, &homes.desktop, &homes.downloads] {
+            use std::os::windows::fs::MetadataExt;
+            let folder = fs::read_dir(home.as_ref().unwrap()).unwrap().flatten().next().unwrap();
+            assert!(folder.metadata().unwrap().file_attributes() & 2 != 0, "hidden");
+        }
         // The next start finds them again and changes nothing.
         assert_eq!(deploy_seeded(&cfg, &homes, "A").unwrap().files, first.files);
 
@@ -532,7 +1117,7 @@ mod tests {
         cfg.deploy_documents_baits = false;
         let less = deploy_seeded(&cfg, &homes, "A").unwrap();
         assert_eq!(less.dirs, [clean_win_path(&homes.main)]);
-        for home in [&homes.documents, &homes.roaming, &homes.local] {
+        for home in [&homes.documents, &homes.desktop, &homes.downloads, &homes.roaming, &homes.local] {
             assert_eq!(fs::read_dir(home.as_ref().unwrap()).unwrap().count(), 0);
         }
         fs::remove_dir_all(&base).unwrap();
@@ -553,11 +1138,104 @@ mod tests {
 
         // Installed later: our file goes, theirs stays and is not watched.
         assert!(deployed.dirs.contains(&roaming.join("Ethereum")));
+        let decoy_in = |name: &str| {
+            deployed.files.iter().find(|f| f.starts_with(roaming.join(name))).unwrap().clone()
+        };
+        let (wallet, jaxx) = (decoy_in("Ethereum"), decoy_in("com.liberty.jaxx"));
+        assert!(!is_taken_over(&deployed.among_programs, &wallet));
         fs::write(roaming.join("Ethereum").join("geth.ipc"), "real").unwrap();
+        // Noticed at once, not only at the next look.
+        assert!(is_taken_over(&deployed.among_programs, &wallet));
+        let shouted = PathBuf::from(wallet.to_string_lossy().to_uppercase());
+        assert!(is_taken_over(&deployed.among_programs, &shouted));
+        assert!(!is_taken_over(&deployed.among_programs, &jaxx));
+        assert!(!is_taken_over(&deployed.among_programs, &main_decoy(&homes, "A", "exodus_seed.txt")));
         let deployed = deploy_seeded(&cfg, &homes, "A").unwrap();
         assert!(!deployed.dirs.contains(&roaming.join("Ethereum")));
         let left: Vec<_> = fs::read_dir(roaming.join("Ethereum")).unwrap().flatten().collect();
         assert_eq!(left.len(), 1);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_made_up_profile_stands_before_the_real_ones() {
+        let (base, homes, mut cfg) = setup("profile");
+        let data = homes.local.clone().unwrap().join(r"Google\Chrome\User Data");
+        for dir in [r"Default\Network", r"Profile 1\Network"] {
+            fs::create_dir_all(data.join(dir)).unwrap();
+            fs::write(data.join(dir).join("Cookies"), "real").unwrap();
+        }
+        let profile = homes.local.clone().unwrap().join(&root_names("A", Place::Local, BROWSER_PROFILES[0])[0]);
+        assert_eq!(profile.parent(), Some(data.as_path()));
+        // Without a rule that lets the browser in, nothing is put there.
+        deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert!(!profile.exists());
+        cfg.protected_apps.push(crate::config::ProtectedAppRule {
+            name: "Chrome".into(),
+            category: crate::config::BROWSERS.into(),
+            enabled: true,
+            is_custom: false,
+            directory: data.clone(),
+            allowed_executables: vec![r"c:\program files\google\chrome\application\chrome.exe".into()],
+        });
+        let deployed = deploy_seeded(&cfg, &homes, "A").unwrap();
+        let ours: Vec<_> = deployed.files.iter().filter(|f| f.starts_with(&profile)).collect();
+        assert_eq!(ours.len(), 3);
+        assert!(!homes.local.as_ref().unwrap().join("Yandex").exists());
+        assert_eq!(fs::metadata(profile.join(r"Network\Cookies")).unwrap().len() >> 20, 12);
+        let first = fs::read_dir(&data).unwrap().flatten().next().unwrap();
+        assert_eq!(first.path(), profile);
+        assert_eq!(deploy_seeded(&cfg, &homes, "A").unwrap().files, deployed.files);
+        // The real files are listed as such, the made-up ones are not.
+        let groups = crate::canary::collect_browser_groups(&cfg);
+        assert_eq!(groups[0].1.len(), 2, "{groups:?}");
+        assert!(cfg.is_process_allowed(
+            r"c:\program files\google\chrome\application\chrome.exe",
+            &profile.join("Login Data")
+        ));
+        cfg.protected_apps[0].enabled = false;
+        deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert!(!profile.exists() && data.join(r"Default\Network\Cookies").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_no_longer_used_is_cleared_of_decoys_only() {
+        let (base, homes, cfg) = setup("moved");
+        let seed = current_user_sid().unwrap_or_default();
+        deploy_seeded(&cfg, &homes, &seed).unwrap();
+        let mine = main_decoy(&homes, &seed, "exodus_seed.txt").with_file_name("mine.txt");
+        fs::write(&mine, "the user's own").unwrap();
+        withdraw_main(&homes.main);
+        assert_eq!(fs::read_dir(&homes.main).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(mine.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn files_of_the_user_are_never_replaced() {
+        let (base, homes, cfg) = setup("own");
+        let mine = main_decoy(&homes, "A", "passwords.csv");
+        fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        fs::write(&mine, "the user's own").unwrap();
+        let first = deploy_seeded(&cfg, &homes, "A").unwrap();
+        // Written into a decoy later on.
+        let edited = main_decoy(&homes, "A", "recovery_phrase.txt");
+        assert!(first.files.contains(&edited));
+        fs::write(&edited, "real words").unwrap();
+        let gone = main_decoy(&homes, "A", "exodus_seed.txt");
+        fs::remove_file(&gone).unwrap();
+
+        let again = deploy_seeded(&cfg, &homes, "A").unwrap();
+        assert_eq!(fs::read(&mine).unwrap(), b"the user's own");
+        assert_eq!(fs::read(&edited).unwrap(), b"real words");
+        assert!(!again.files.contains(&mine) && !again.files.contains(&edited));
+        assert!(again.files.contains(&gone), "a deleted decoy comes back");
+        // Switching the decoys off leaves them alone too.
+        let mut off = cfg.clone();
+        (off.decoy_wallets, off.decoy_credentials) = (false, false);
+        deploy_seeded(&off, &homes, "A").unwrap();
+        assert!(mine.exists() && edited.exists() && !gone.exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -575,8 +1253,8 @@ mod tests {
         fs::write(docs.join("mine.txt"), "the user's own").unwrap();
         let deployed = deploy_seeded(&cfg, &homes, "A").unwrap();
         assert!(!old.exists());
-        assert!(deployed.files.contains(&docs.join("accounts_export.csv")));
-        assert!(!deployed.files.contains(&docs.join("mine.txt")));
+        assert!(!deployed.files.iter().any(|file| file.starts_with(&docs)));
+        assert_eq!(fs::read_dir(&docs).unwrap().count(), 1);
         assert_eq!(fs::read(docs.join("mine.txt")).unwrap(), b"the user's own");
         fs::remove_dir_all(&base).unwrap();
     }

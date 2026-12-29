@@ -7,8 +7,10 @@ mod canvas;
 mod clipper;
 mod config;
 mod decoys;
+mod filetrace;
 mod gui;
 mod incidents;
+mod ledger;
 mod monitor;
 mod responder;
 mod sacl;
@@ -26,6 +28,7 @@ use crate::canary::deploy_and_collect_targets;
 use crate::config::{GuardConfig, ResponseMode};
 use crate::decoys::Homes;
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
+use crate::filetrace::{FileTrace, WatchList};
 use crate::monitor::{is_process_elevated, poll_open_files, BrowserPoll, KernelAuditWatcher};
 use crate::responder::IncidentResponder;
 use crate::state::{wide_null, AppContext};
@@ -335,6 +338,22 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     ctx.kernel_audit_active
         .store(kernel_audit.is_active(), Ordering::Relaxed);
 
+    // Hears of reads at once and reacts in its own thread; the audit log comes a second later.
+    let start_trace = |cfg: &GuardConfig, targets: &crate::canary::WatchedTargets, responder: &IncidentResponder| {
+        let (ctx, mut responder) = (Arc::clone(&ctx), responder.clone());
+        FileTrace::start(
+            filetrace::SESSION,
+            WatchList::new(cfg, targets),
+            Box::new(move |pid, path, of_app| {
+                let cfg = ctx.config.read().unwrap().clone();
+                responder.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", of_app);
+            }),
+        )
+    };
+    const TRACE_RETRY: Duration = Duration::from_secs(30);
+    let mut trace: Option<FileTrace> = None;
+    let mut trace_started: Option<Instant> = None;
+
     // With kernel audit Windows itself reports every read; polling is only a backstop then.
     const BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
     const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -391,7 +410,18 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 use_audit && kernel_audit.covers_browsers(),
             );
 
+            if !use_audit || trace.as_ref().is_some_and(FileTrace::is_dead) {
+                trace = None;
+            }
             if use_audit {
+                match &trace {
+                    Some(trace) => trace.watch(WatchList::new(&current_cfg, &targets)),
+                    None if is_due(trace_started, TRACE_RETRY) => {
+                        trace_started = Some(Instant::now());
+                        trace = start_trace(&current_cfg, &targets, &responder);
+                    }
+                    None => {}
+                }
                 kernel_audit.sync_watched_prefixes(&current_cfg, &targets);
                 kernel_audit.poll_security_events(&current_cfg, &mut responder);
             }
@@ -400,13 +430,16 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         let sleep_ms = current_cfg.poll_interval_ms.clamp(60, 1000);
         thread::sleep(Duration::from_millis(sleep_ms));
     }
+    drop(trace);
     kernel_audit.shut_down();
 }
 
-/// Notes who signed the allowed programs, now and whenever new ones are added. In its own thread,
+/// Notes who signed the allowed programs, now and whenever new ones are added, and looks for
+/// messengers in unusual places. In its own thread,
 /// because reading large programs takes a while.
 fn learn_publishers(ctx: &AppContext) {
     let mut again = true;
+    let mut seen = Vec::new();
     while ctx.running.load(Ordering::Relaxed) {
         let cfg = ctx.config.read().unwrap().clone();
         let found = cfg.find_publishers(again);
@@ -422,11 +455,48 @@ fn learn_publishers(ctx: &AppContext) {
             }
             let _ = cfg.save(&ctx.config_path);
         }
-        for _ in 0..30 {
+        for second in 0..30 {
             if !ctx.running.load(Ordering::Relaxed) {
                 return;
             }
+            if second % 5 == 0 {
+                guard_running_messengers(ctx, &mut seen);
+            }
             thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+/// Telegram can lie in any folder. While it runs its folder is known, and gets guarded.
+/// `seen`: programs already dealt with, because checking a signature takes a while.
+fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>) {
+    for exe in responder::running_messengers() {
+        if seen.contains(&exe) || ctx.config.read().unwrap().unguarded_session_of(&exe).is_none() {
+            continue;
+        }
+        seen.push(exe.clone());
+        let place = exe.parent().unwrap_or(&exe).display().to_string();
+        if !config::is_telegram(&exe) {
+            ctx.notify(
+                "Копия Telegram без охраны",
+                &format!("{place}\nНа ней нет подписи Telegram. Если вы ей доверяете, добавьте её на вкладке «Защита»."),
+                true,
+            );
+            continue;
+        }
+        let added = {
+            // The user may have changed the list in the meantime.
+            let mut cfg = ctx.config.write().unwrap();
+            let session = cfg.unguarded_session_of(&exe);
+            let added = session.is_some_and(|session| cfg.guard_session(&exe, session));
+            if added {
+                let _ = cfg.save(&ctx.config_path);
+            }
+            added
+        };
+        if added {
+            ctx.notify("Telegram под охраной", &format!("Vigil нашёл его в папке {place}"), false);
+            ctx.request_gui_repaint();
         }
     }
 }
