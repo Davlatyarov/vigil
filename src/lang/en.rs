@@ -123,7 +123,8 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("Telegram под охраной", "Telegram is guarded"),
     ("Vigil нашёл его в папке {}", "Vigil found it in the folder {}"),
     ("Telegram работает без охраны", "Telegram is running unprotected"),
-    ("Его защита была убрана. Верните её на вкладке «Защита» кнопкой «Искать».", "Its protection was removed. Restore it on the Protection tab with the Search button."),
+    ("Его охрана выключена. Включите её на вкладке «Защита».", "Its guard is switched off. Switch it on in the Protection tab."),
+    ("Его охрана убрана. Верните её на вкладке «Защита» кнопкой «Искать».", "Its guard was removed. Bring it back with the Search button in the Protection tab."),
     // Clipboard
     ("Всё спокойно, подмены не было", "All quiet, no address was swapped"),
     ("Подмена поймана на приманке ({}). Чужой адрес: {}", "A swap was caught with bait ({}). Foreign address: {}"),

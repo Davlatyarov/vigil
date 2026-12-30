@@ -670,16 +670,17 @@ impl GuardConfig {
         (!removed && !self.has_rule_for(&session)).then_some(session)
     }
 
-    /// A running messenger whose real session no enabled rule covers right now — because the user
-    /// removed or switched it off. Returned so Vigil can warn instead of silently leaving it open.
-    pub fn session_left_unprotected(&self, exe: &Path) -> Option<PathBuf> {
-        let session = Self::session_of(exe)?;
-        let key = normalize_path_key(&session);
-        let guarded = self
-            .protected_apps
-            .iter()
-            .any(|r| r.enabled && normalize_path_key(&r.directory) == key);
-        (!guarded).then_some(session)
+    /// What to tell the user about a running messenger whose session they switched off or took off
+    /// the list. `None` if it is guarded, or if it is new and Vigil can guard it by itself.
+    pub fn how_to_guard_again(&self, exe: &Path) -> Option<&'static str> {
+        let key = normalize_path_key(&Self::session_of(exe)?);
+        let mut rules = self.protected_apps.iter().filter(|r| normalize_path_key(&r.directory) == key).peekable();
+        if rules.peek().is_some() {
+            return (!rules.any(|r| r.enabled)).then_some("Его охрана выключена. Включите её на вкладке «Защита».");
+        }
+        self.removed_by_user
+            .contains(&key)
+            .then_some("Его охрана убрана. Верните её на вкладке «Защита» кнопкой «Искать».")
     }
 
     /// Starts to guard the session of a Telegram whose signature has been checked. It is allowed
@@ -1557,7 +1558,7 @@ mod tests {
         cfg.add_custom_protected_app("Mine".into(), r"c:\some app\data".into(), r"C:\a.exe".into());
         assert_eq!(cfg.protected_apps.len(), 1);
         cfg.remove_protected_app(0);
-        cfg.search_again();
+        cfg.removed_by_user.clear();
         assert!(add(&mut cfg));
     }
 
@@ -1616,11 +1617,15 @@ mod tests {
             Some(portable.join(r"TelegramForcePortable\tdata"))
         );
         let session = cfg.unguarded_session_of(&exe(&plain)).unwrap();
-        assert!(cfg.session_left_unprotected(&exe(&plain)).is_some(), "running, not guarded yet");
+        assert_eq!(cfg.how_to_guard_again(&exe(&plain)), None, "new: guarded without asking");
         assert!(cfg.guard_session(&exe(&plain), session.clone()));
         assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None, "guarded now");
-        assert_eq!(cfg.session_left_unprotected(&exe(&plain)), None, "guarded and on");
+        assert_eq!(cfg.how_to_guard_again(&exe(&plain)), None, "guarded and on");
         assert!(cfg.protected_apps[0].enabled);
+        // Switched off: the search button would not switch it on again, so it is not suggested.
+        cfg.protected_apps[0].enabled = false;
+        assert!(cfg.how_to_guard_again(&exe(&plain)).unwrap().contains("выключена"));
+        cfg.protected_apps[0].enabled = true;
         // A file of that name without Telegram's signature is not let in.
         fs::write(exe(&plain), "not Telegram").unwrap();
         let low = exe(&plain).to_string_lossy().to_lowercase();
@@ -1630,7 +1635,11 @@ mod tests {
         // so the user can be warned instead of losing protection silently.
         cfg.remove_protected_app(0);
         assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None);
-        assert!(cfg.session_left_unprotected(&exe(&plain)).is_some(), "removed -> warn");
+        assert!(cfg.how_to_guard_again(&exe(&plain)).unwrap().contains("«Искать»"));
+        // The search button forgets removals; the running copy can then be guarded again.
+        cfg.removed_by_user.clear();
+        assert_eq!(cfg.how_to_guard_again(&exe(&plain)), None);
+        assert_eq!(cfg.unguarded_session_of(&exe(&plain)), Some(session));
         fs::remove_dir_all(&base).unwrap();
     }
 

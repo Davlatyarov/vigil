@@ -498,6 +498,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
 fn learn_publishers(ctx: &AppContext) {
     let mut again = true;
     let mut seen = Vec::new();
+    let mut warned = Vec::new();
     while ctx.running.load(Ordering::Relaxed) {
         let cfg = ctx.config.read().unwrap().clone();
         let found = cfg.find_publishers(again);
@@ -518,7 +519,7 @@ fn learn_publishers(ctx: &AppContext) {
                 return;
             }
             if second % 5 == 0 {
-                guard_running_messengers(ctx, &mut seen);
+                guard_running_messengers(ctx, &mut seen, &mut warned);
             }
             thread::sleep(Duration::from_secs(1));
         }
@@ -526,14 +527,27 @@ fn learn_publishers(ctx: &AppContext) {
 }
 
 /// Telegram can lie in any folder. While it runs its folder is known, and gets guarded.
-/// `seen`: programs already dealt with, because checking a signature takes a while.
-fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>) {
+/// `seen`: programs already dealt with, because checking a signature takes a while. `warned`: those
+/// the user left unguarded and has been told about; kept apart, so that they can be guarded again.
+fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>, warned: &mut Vec<PathBuf>) {
     for exe in responder::running_messengers() {
-        if seen.contains(&exe) {
+        let (advice, unguarded) = {
+            let cfg = ctx.config.read().unwrap();
+            (cfg.how_to_guard_again(&exe), cfg.unguarded_session_of(&exe).is_some())
+        };
+        if let Some(advice) = advice {
+            if !warned.contains(&exe) {
+                warned.push(exe.clone());
+                if config::is_telegram(&exe) {
+                    let place = exe.parent().unwrap_or(&exe).display();
+                    ctx.notify("Telegram работает без охраны", &format!("{place}\n{advice}"), true);
+                }
+            }
+            // Once the user brings it back, it is to be looked at afresh.
+            seen.retain(|known| known != &exe);
             continue;
         }
-        // Guarded already by an enabled rule, or its session cannot be found at all: nothing to do.
-        if ctx.config.read().unwrap().session_left_unprotected(&exe).is_none() {
+        if !unguarded || seen.contains(&exe) {
             continue;
         }
         seen.push(exe.clone());
@@ -559,14 +573,6 @@ fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>) {
         if added {
             ctx.notify("Telegram под охраной", &format!("Vigil нашёл его в папке {place}"), false);
             ctx.request_gui_repaint();
-        } else {
-            // A verified Telegram is running, but its session is deliberately off the list. Don't
-            // let the user stay unaware that it is unprotected.
-            ctx.notify(
-                "Telegram работает без охраны",
-                &format!("{place}\nЕго защита была убрана. Верните её на вкладке «Защита» кнопкой «Искать»."),
-                true,
-            );
         }
     }
 }
