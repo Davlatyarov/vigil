@@ -33,6 +33,7 @@ Open the journal, right-click the entry and choose what to do. Trust only progra
 ## What Vigil cannot do
 
 - Find and remove viruses.
+- Always be in time when the stolen files are tiny. Telegram and Steam sessions are read in a fraction of a second: Vigil freezes the thief, but some files may already have been read. Set a passcode and two-step verification in Telegram and turn on Steam Guard. If Vigil stopped a thief at these files, end your other sessions in the Telegram and Steam settings.
 - Notice malicious code inside the browser or messenger itself, or fake extensions.
 - Protect against a program that already has administrator rights and switches the protection off.
 - Fool someone who has studied Vigil and looks for its decoys. Their names, dates and content differ on every computer and cannot be worked out, but similar names can be guessed.
