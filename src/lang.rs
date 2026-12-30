@@ -242,7 +242,10 @@ mod tests {
             let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
             for text in quoted(code).into_iter().filter(|text| is_russian(text)) {
                 // Old names in settings, and the name of the language itself.
-                if matches!(text.as_str(), "Куки и Сессии" | "Русский") {
+                if matches!(text.as_str(), "Куки и Сессии" | "Русский")
+                    // Only looked for in the category of a record, never shown.
+                    || matches!(text.as_str(), "Ловушка" | "кошел" | "расширени" | "браузер")
+                {
                     continue;
                 }
                 count += 1;

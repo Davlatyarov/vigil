@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod advice;
 mod audit;
 mod autostart;
 mod canary;

@@ -53,7 +53,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, IsWindowVisible, SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, IsZoomed, KillTimer, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IDC_HAND, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    IDC_HAND, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_CAPTURECHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -141,6 +141,7 @@ enum UiAction {
     },
     DeleteSingleIncident(u64),
     ReportIncident(u64),
+    AdviseOnIncident(u64),
 
     // Whitelist
     AddWhitelistExe,
@@ -1110,9 +1111,11 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
     let m_exp = wide_text("Показать в папке");
     let m_kill = wide_text("Завершить");
     let m_report = wide_text("Сообщить автору");
+    let m_advice = wide_text("Что делать?");
     let m_del = wide_text("Удалить запись");
 
     if !rec.own_test {
+        AppendMenuW(hmenu, MF_STRING, 7, m_advice.as_ptr());
         AppendMenuW(hmenu, MF_STRING, 1, m_wl.as_ptr());
         AppendMenuW(hmenu, MF_STRING, 2, m_wl_run.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
@@ -1162,6 +1165,7 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
         4 => handle_ui_action(hwnd, UiAction::KillIncidentPid(rec.id)),
         5 => handle_ui_action(hwnd, UiAction::DeleteSingleIncident(rec.id)),
         6 => handle_ui_action(hwnd, UiAction::ReportIncident(rec.id)),
+        7 => handle_ui_action(hwnd, UiAction::AdviseOnIncident(rec.id)),
         _ => {}
     }
 }
@@ -1328,6 +1332,14 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::RevealIncidentFile(path) => {
             reveal_in_explorer(&path);
+        }
+        UiAction::AdviseOnIncident(rec_id) => {
+            let rec = ctx.incidents.lock().ok().and_then(|s| s.records.iter().find(|r| r.id == rec_id).cloned());
+            if let Some(rec) = rec {
+                // Already in the right language.
+                let (text, title) = (wide_null(&crate::advice::text(&rec)), wide_text("Что делать?"));
+                unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_ICONINFORMATION) };
+            }
         }
         UiAction::ReportIncident(rec_id) => {
             let rec = ctx.incidents.lock().ok().and_then(|s| s.records.iter().find(|r| r.id == rec_id && !r.own_test).cloned());

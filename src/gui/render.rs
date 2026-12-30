@@ -1178,6 +1178,7 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         let mut buttons = Vec::new();
         // Our checks use PowerShell. Trusting it would let thieves in who use it as well.
         if !rec.own_test {
+            buttons.push(("Что делать?", Style::Normal, UiAction::AdviseOnIncident(rec.id)));
             buttons.push(("Доверять", Style::Normal, trust(false)));
             buttons.push(("Доверять и запустить", Style::Normal, trust(true)));
         }
@@ -1462,7 +1463,7 @@ mod tests {
                 status,
             });
         }
-        ctx.selected_incident_id.store(2, Ordering::Relaxed);
+        ctx.selected_incident_id.store(3, Ordering::Relaxed);
         (dir, ctx)
     }
 
