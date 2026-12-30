@@ -4,19 +4,21 @@
 
 # Vigil
 
-**Stops programs that steal passwords, sessions and wallets on Windows**
+**A helper for your antivirus: stops the theft of passwords, accounts and wallets**
 
 [Русский](README.md) · **English**
 
-[![Latest release](https://img.shields.io/github/v/release/Davlatyarov/vigil?label=release&color=2f80ed)](https://github.com/Davlatyarov/vigil/releases/latest)
-[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](#requirements)
-[![GPL-3.0 license](https://img.shields.io/badge/license-GPL--3.0-lightgrey)](LICENSE)
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-2f80ed?style=for-the-badge)](https://github.com/Davlatyarov/vigil/releases/latest/download/Vigil-Setup.exe)
+
+[![Version](https://img.shields.io/github/v/release/Davlatyarov/vigil?label=version&color=2b3440)](https://github.com/Davlatyarov/vigil/releases/latest)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20and%2011-2b3440)](#requirements)
+[![GPL-3.0 license](https://img.shields.io/badge/license-GPL--3.0-2b3440)](LICENSE)
 
 [Download](#download-and-install) · [Features](#what-it-does) · [How it differs](#how-vigil-differs) · [Guide](#how-to-use-it) · [Questions](#questions) · [Limits](#what-vigil-cannot-do)
 
 </div>
 
-<p align="center"><img src="docs/images/demo-en.gif" width="800" alt="Vigil stops a program that opened a decoy: the freeze, the notification and the Close it button in the journal"></p>
+<p align="center"><img src="docs/images/demo-en.webp" width="800" alt="Vigil stops a program that opened a decoy: the freeze, the notification and the Close it button in the journal"></p>
 <p align="center"><sub>A made-up example: the Vigil window is real, the malware is drawn. The pictures below show made-up examples too.</sub></p>
 
 A password stealer usually arrives with a “free” program, a cheat or a cracked game. Within seconds it copies browser passwords and cookies, the Telegram session, the Discord token and wallet files, and sends them to its owner. After that it often needs neither your password nor a text message code: the stolen session is already signed in.
@@ -85,7 +87,7 @@ An antivirus, a password manager and Vigil do different jobs and work best toget
 Also worth knowing:
 
 - **It sends nothing about you.** No server, accounts, ads or statistics.
-- **It does not nag.** You get a message when something was caught. It looks for updates only when you open the window.
+- **Install and forget.** Vigil starts with Windows by itself. You get a message when something was caught. It looks for updates only when you open the window.
 - **You hardly notice it.** On our computer it takes about 2% of one processor core and 7–14 MB of memory.
 - **Open source.** Anybody can check what it does. It is free.
 - **Updates cannot be faked.** Vigil only accepts files signed by its author.

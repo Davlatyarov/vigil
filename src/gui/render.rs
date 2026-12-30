@@ -1480,7 +1480,7 @@ mod tests {
         // The steps of the moving picture in the README: nothing yet, frozen, closed by the user.
         if let Ok(step) = std::env::var("VIGIL_PREVIEW_STORY") {
             let mut store = ctx.incidents.lock().unwrap();
-            store.records.truncate((step != "0") as usize);
+            store.records.retain(|rec| [1, 3, 5, 6].contains(&rec.id) && (step != "0" || rec.id != 1));
             if step == "2" {
                 store.records[0].status = IncidentStatus::Terminated;
             }
