@@ -177,10 +177,7 @@ impl Listener {
         let path: String = char::decode_utf16(units)
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect();
-        self.drives.iter().find_map(|(device, drive)| {
-            let start = path.get(..device.len())?;
-            start.eq_ignore_ascii_case(device).then(|| format!("{drive}{}", &path[device.len()..]))
-        })
+        with_letter(&path, &self.drives)
     }
 }
 
@@ -207,6 +204,22 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         // Version 1 of the events has been in use since Windows 8.
         listener.event(descriptor.Id, pid, data);
     }
+}
+
+/// `C:\file` for `\Device\HarddiskVolume3\file`, if a drive stands for that device.
+fn with_letter(path: &str, drives: &[(String, String)]) -> Option<String> {
+    drives.iter().find_map(|(device, drive)| {
+        let start = path.get(..device.len())?;
+        start.eq_ignore_ascii_case(device).then(|| format!("{drive}{}", &path[device.len()..]))
+    })
+}
+
+/// The audit log names files on some drives, mostly further ones, by their device.
+pub fn with_drive_letter(path: String) -> String {
+    if !path.starts_with(r"\Device\") {
+        return path;
+    }
+    with_letter(&path, &drives()).unwrap_or(path)
 }
 
 fn drives() -> Vec<(String, String)> {
@@ -411,6 +424,15 @@ mod tests {
         data.extend(object.to_le_bytes());
         data.extend([0u8; 24]);
         data
+    }
+
+    #[test]
+    fn a_device_gets_its_drive_letter() {
+        let (device, drive) = drives().into_iter().find(|(_, drive)| drive == r"C:\").unwrap();
+        assert_eq!(with_drive_letter(format!("{device}Мой файл.txt")), format!("{drive}Мой файл.txt"));
+        for same in [r"D:\file", r"\Device\NoSuchVolume\file"] {
+            assert_eq!(with_drive_letter(same.into()), same);
+        }
     }
 
     #[test]

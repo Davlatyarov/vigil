@@ -1,7 +1,7 @@
 use crate::audit::{cover_files, cover_folders, cover_single_files, AuditSwitch};
 use crate::canary::{clean_win_path, WatchedTargets};
 use crate::config::GuardConfig;
-use crate::filetrace::WatchList;
+use crate::filetrace::{with_drive_letter, WatchList};
 use crate::responder::IncidentResponder;
 use crate::sacl::enable_privilege;
 use crate::state::wide_null;
@@ -558,7 +558,7 @@ impl KernelAuditWatcher {
             if (access_mask & 0x1) == 0 {
                 continue;
             }
-            let Some(obj_name) = extract_event_data(&xml, "ObjectName") else {
+            let Some(obj_name) = extract_event_data(&xml, "ObjectName").map(with_drive_letter) else {
                 continue;
             };
             let obj_lower = obj_name.to_lowercase();
@@ -574,7 +574,7 @@ impl KernelAuditWatcher {
             }
 
             if let Some(of_app) = self.list.is_app_file(&obj_lower) {
-                let proc_name = extract_event_data(&xml, "ProcessName");
+                let proc_name = extract_event_data(&xml, "ProcessName").map(with_drive_letter);
 
                 if responder.evaluate_and_respond(
                     cfg,
