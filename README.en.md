@@ -6,7 +6,7 @@ Vigil keeps foreign programs from quietly reading your passwords, sessions and w
 
 ## Download
 
-`Vigil-Setup.exe` is on the [releases](https://github.com/Davlatyarov/vigil-releases/releases/latest) page.
+`Vigil-Setup.exe` is on the [releases](https://github.com/Davlatyarov/vigil/releases/latest) page.
 
 The file does not carry a paid publisher's signature yet, so Windows may warn about an unknown program. Download Vigil only from here.
 

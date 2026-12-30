@@ -6,7 +6,7 @@ Vigil не даёт чужим программам незаметно проч�
 
 ## Скачать
 
-`Vigil-Setup.exe` лежит на странице [выпусков](https://github.com/Davlatyarov/vigil-releases/releases/latest).
+`Vigil-Setup.exe` лежит на странице [выпусков](https://github.com/Davlatyarov/vigil/releases/latest).
 
 У файла пока нет платной подписи издателя, поэтому Windows может предупредить о неизвестной программе. Скачивайте Vigil только отсюда.
 

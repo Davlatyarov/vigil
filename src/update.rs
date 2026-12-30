@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_SHA256_ALG_HANDLE,
 };
 
-const SOURCE: &str = "https://github.com/Davlatyarov/vigil-releases/releases/latest/download/";
+const SOURCE: &str = "https://github.com/Davlatyarov/vigil/releases/latest/download/";
 const DESCRIPTION: &str = "update.txt";
 const PROGRAM: &str = "Vigil-Setup.exe";
 /// The public half of the key, as two numbers of 32 bytes each.
