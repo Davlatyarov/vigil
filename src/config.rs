@@ -86,6 +86,9 @@ pub struct GuardConfig {
     pub poll_interval_ms: u64,
     #[serde(default = "default_true")]
     pub use_kernel_audit_when_elevated: bool,
+    /// Stop a program while it is still opening a decoy (see `instant`).
+    #[serde(default = "default_true")]
+    pub instant_freeze: bool,
     #[serde(default = "default_true")]
     pub enable_notifications: bool,
     #[serde(default = "default_true")]
@@ -163,6 +166,7 @@ impl Default for GuardConfig {
             canary_dir: default_main_dir(),
             poll_interval_ms: 150,
             use_kernel_audit_when_elevated: true,
+            instant_freeze: true,
             enable_notifications: true,
             minimize_to_tray: true,
             show_tray_icon: true,

@@ -12,6 +12,7 @@ mod browser_guard;
 mod filetrace;
 mod gui;
 mod incidents;
+mod instant;
 mod lang;
 mod ledger;
 mod monitor;
@@ -33,6 +34,7 @@ use crate::canary::deploy_and_collect_targets;
 use crate::config::{GuardConfig, ResponseMode};
 use crate::decoys::Homes;
 use crate::gui::{create_and_run_gui, WM_APP_SHOW_WINDOW};
+use crate::instant::InstantGuard;
 use crate::browser_guard::BrowserGuard;
 use crate::lang::Lang;
 use crate::filetrace::{FileTrace, WatchList};
@@ -174,9 +176,8 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let targets = deploy_and_collect_targets(&cfg, &base_dir)?;
-
     if run_self_test {
+        let targets = deploy_and_collect_targets(&cfg, &base_dir)?;
         return execute_self_test(&base_dir, &mut cfg, &targets);
     }
 
@@ -197,7 +198,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         // The task did not come up: better to run without admin rights than not at all.
-        return run_guard(base_dir, resolved_config_path, cfg, targets, start_in_background);
+        return run_guard(base_dir, resolved_config_path, cfg, start_in_background);
     }
 
     run_guard_locked(
@@ -205,7 +206,6 @@ fn run() -> Result<()> {
         base_dir,
         resolved_config_path,
         cfg,
-        targets,
         start_in_background,
     )
 }
@@ -214,12 +214,11 @@ fn run_guard(
     base_dir: PathBuf,
     config_path: PathBuf,
     cfg: GuardConfig,
-    targets: crate::canary::WatchedTargets,
     start_in_background: bool,
 ) -> Result<()> {
     match acquire_singleton_mutex() {
         Some(guard) => {
-            run_guard_locked(guard, base_dir, config_path, cfg, targets, start_in_background)
+            run_guard_locked(guard, base_dir, config_path, cfg, start_in_background)
         }
         None => Ok(()),
     }
@@ -230,11 +229,12 @@ fn run_guard_locked(
     base_dir: PathBuf,
     resolved_config_path: PathBuf,
     mut cfg: GuardConfig,
-    targets: crate::canary::WatchedTargets,
     start_in_background: bool,
 ) -> Result<()> {
     let load_warning = cfg.load_warning.take();
     migrate_legacy_autostart(cfg.response_mode);
+    // Only now that no other copy is running: it has decoys of its own.
+    let targets = deploy_and_collect_targets(&cfg, &base_dir)?;
 
     let ctx = AppContext::new(base_dir, resolved_config_path, cfg, targets);
 
@@ -382,7 +382,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         .store(kernel_audit.is_active(), Ordering::Relaxed);
 
     // Hears of reads at once and reacts in its own thread; the audit log comes a second later.
-    let start_trace = |cfg: &GuardConfig, targets: &crate::canary::WatchedTargets, responder: &IncidentResponder| {
+    let start_trace = |cfg: &GuardConfig, targets: &crate::canary::WatchedTargets, responder: &IncidentResponder, guard: Option<&InstantGuard>| {
         let (ctx, mut responder) = (Arc::clone(&ctx), responder.clone());
         let (settings, warner, mut browsers) = (Arc::clone(&ctx), responder.clone(), BrowserGuard::new());
         FileTrace::start(
@@ -398,8 +398,21 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                     browsers.look_at(&cfg, event, &warner);
                 }
             }),
+            guard.map(InstantGuard::reports),
         )
     };
+    let start_guard = |responder: &IncidentResponder| {
+        let (settings, watcher) = (Arc::clone(&ctx), responder.clone());
+        let (ctx, responder) = (Arc::clone(&ctx), responder.clone());
+        InstantGuard::start(
+            Box::new(move |pid, path| watcher.suspect_at_decoy(&settings.config.read().unwrap(), pid, path)),
+            Arc::new(move |pid, path| {
+                let cfg = ctx.config.read().unwrap().clone();
+                responder.clone().evaluate_and_respond(&cfg, pid, None, path, "InstantFreeze", false);
+            }),
+        )
+    };
+    let mut guard: Option<InstantGuard> = None;
     const TRACE_RETRY: Duration = Duration::from_secs(30);
     let mut trace: Option<FileTrace> = None;
     let mut trace_started: Option<Instant> = None;
@@ -447,7 +460,8 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 }
                 poll_open_files(
                     &current_cfg,
-                    &targets.canary_files,
+                    // Asking who uses a decoy would break the lock on it.
+                    if guard.is_some() { &[] } else { targets.canary_files.as_slice() },
                     &targets.protected_groups,
                     &mut responder,
                     check_apps,
@@ -460,21 +474,38 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 use_audit && kernel_audit.covers_browsers(),
             );
 
+            let wants_guard =
+                current_cfg.instant_freeze && current_cfg.response_for(false) != ResponseMode::Alert;
             if !use_audit || trace.as_ref().is_some_and(FileTrace::is_dead) {
+                // Without the reports nobody may be made to wait.
+                guard = None;
                 trace = None;
+            }
+            if trace.is_some() && wants_guard != guard.is_some() {
+                (guard, trace, trace_started) = (None, None, None);
             }
             if use_audit {
                 match &trace {
                     Some(trace) => trace.watch(WatchList::new(&current_cfg, &targets)),
                     None if is_due(trace_started, TRACE_RETRY) => {
                         trace_started = Some(Instant::now());
-                        trace = start_trace(&current_cfg, &targets, &responder);
+                        guard = if wants_guard { start_guard(&responder) } else { None };
+                        trace = start_trace(&current_cfg, &targets, &responder, guard.as_ref());
+                        if trace.is_none() {
+                            guard = None;
+                        }
                     }
                     None => {}
+                }
+                // Before the first report nobody may be made to wait either.
+                if let Some(guard) = guard.as_ref().filter(|_| trace.as_ref().is_some_and(FileTrace::hears)) {
+                    guard.watch(&targets.canary_files);
                 }
                 kernel_audit.sync_watched_prefixes(&current_cfg, &targets);
                 kernel_audit.poll_security_events(&current_cfg, &mut responder);
             }
+        } else if guard.is_some() {
+            (guard, trace, trace_started) = (None, None, None);
         }
 
         let sleep_ms = current_cfg.poll_interval_ms.clamp(60, 1000);
@@ -490,6 +521,7 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
             thread::sleep(Duration::from_millis(sleep_ms));
         }
     }
+    drop(guard);
     drop(trace);
     kernel_audit.shut_down();
 }

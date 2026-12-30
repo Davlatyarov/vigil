@@ -248,6 +248,22 @@ impl IncidentResponder {
 
     }
 
+    /// Quick check whether a program that is just opening a decoy has to be stopped. It is waiting
+    /// for the answer, so nothing slow here. Returns when it was started.
+    pub fn suspect_at_decoy(&self, cfg: &GuardConfig, pid: u32, decoy: &Path) -> Option<u64> {
+        if !cfg.protection_enabled || pid == 0 || pid == 4 || pid == self.self_pid {
+            return None;
+        }
+        let (path, started) = query_process_identity(pid)?;
+        let exe_lower = path.to_lowercase();
+        let name = exe_name_lower(&path);
+        let harmless = started == 0
+            || cfg.is_process_allowed(&exe_lower, decoy)
+            || (VITAL.contains(&name.as_str()) && is_admin_only(&exe_lower))
+            || self.already_handled(pid, started, &name);
+        (!harmless).then_some(started)
+    }
+
     /// Quick check whether a process holding some watched file has to be looked at closely.
     /// `check_apps`: also look at programs that are allowed in at least one protected folder.
     pub fn needs_attribution(&self, cfg: &GuardConfig, pid: u32, check_apps: bool) -> bool {
@@ -516,13 +532,85 @@ pub fn control_process(
                         Err("TerminateProcess failed".to_string())
                     }
                 }
-                ProcessAction::Suspend => call_nt_process_control(handle, b"NtSuspendProcess\0"),
+                ProcessAction::Suspend => {
+                    let done = call_nt_process_control(handle, b"NtSuspendProcess\0");
+                    if done.is_ok() {
+                        std::thread::spawn(move || let_it_end(pid, expected_start));
+                    }
+                    done
+                }
                 ProcessAction::Resume => call_nt_process_control(handle, b"NtResumeProcess\0"),
             }
         };
         CloseHandle(handle);
         result
     }
+}
+
+/// A program frozen while it is just ending can neither end nor be stopped, and whoever wants the
+/// files it still holds hangs. It does nothing any more, so it is let go. The freeze can take hold
+/// a little later than it is asked for, so look for a while.
+fn let_it_end(pid: u32, expected_start: u64) {
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if handle.is_null() {
+                return;
+            }
+            let same = handle_start_time(handle) == Some(expected_start);
+            let ending = same && is_ending(handle);
+            if ending {
+                resume_threads(pid);
+            }
+            CloseHandle(handle);
+            if !same {
+                return;
+            }
+        }
+    }
+}
+
+unsafe fn is_ending(process: HANDLE) -> bool {
+    type Query = unsafe extern "system" fn(HANDLE, i32, *mut usize, u32, *mut u32) -> i32;
+    /// PROCESS_EXTENDED_BASIC_INFORMATION in words: its size, the six of the basic one, flags.
+    const WORDS: usize = 8;
+    const IS_DELETING: usize = 0x4;
+    let ntdll = GetModuleHandleW(crate::state::wide_null("ntdll.dll").as_ptr());
+    let Some(query) = GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr().cast()) else {
+        return false;
+    };
+    let query: Query = std::mem::transmute(query);
+    let mut info = [0usize; WORDS];
+    let size = std::mem::size_of_val(&info);
+    info[0] = size;
+    query(process, 0, info.as_mut_ptr(), size as u32, std::ptr::null_mut()) == 0 && info[WORDS - 1] & IS_DELETING != 0
+}
+
+unsafe fn resume_threads(pid: u32) {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut entry: THREADENTRY32 = std::mem::zeroed();
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut more = Thread32First(snapshot, &mut entry);
+    while more != 0 {
+        if entry.th32OwnerProcessID == pid {
+            let thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
+            if !thread.is_null() {
+                // It may have been frozen more than once.
+                while matches!(ResumeThread(thread), 2..=127) {}
+                CloseHandle(thread);
+            }
+        }
+        more = Thread32Next(snapshot, &mut entry);
+    }
+    CloseHandle(snapshot);
 }
 
 unsafe fn call_nt_process_control(handle: HANDLE, symbol_nul: &[u8]) -> Result<(), String> {

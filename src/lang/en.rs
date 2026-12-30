@@ -366,6 +366,8 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("Запускать с правами администратора", "Start with administrator rights"),
     ("Полная защита без запроса при каждом входе. Копия ставится в Program Files", "Full protection without a question at every sign-in. Installs a copy into Program Files"),
     ("Значок возле часов", "Icon next to the clock"),
+    ("Мгновенная заморозка у ловушек", "Instant freeze at decoys"),
+    ("Останавливать программу, пока она ещё открывает ловушку. Нужны права администратора", "Stop a program while it is still opening a decoy. Needs administrator rights"),
     ("Без него окно открывается ярлыком или из меню «Пуск». Защита работает, уведомления приходят", "Without it, open the window from the shortcut or the Start menu. Protection and notifications go on"),
     ("Защита работает. Чтобы открыть окно, запустите Vigil ещё раз.", "The protection is working. Start Vigil again to open the window."),
     ("Окно скрыто, защита продолжает работать. Чтобы открыть его, запустите Vigil ещё раз.", "The window is hidden, the protection goes on. Start Vigil again to open it."),

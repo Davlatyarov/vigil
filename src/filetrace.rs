@@ -5,6 +5,7 @@
 use crate::browser_guard::ProcessEvent;
 use crate::canary::{is_browser_secret, is_extension_data, is_sensitive_protected_file, WatchedTargets};
 use crate::config::GuardConfig;
+use crate::instant::Reports;
 use crate::state::wide_null;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -12,7 +13,7 @@ use std::mem::{size_of, zeroed};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
@@ -41,6 +42,8 @@ const READ: u16 = 15;
 /// `FlushTimer` counts milliseconds; missing in windows-sys.
 const USE_MS_FLUSH_TIMER: u32 = 0x10;
 const FLUSH_MS: u32 = 10;
+/// Some program somewhere always opens a file or starts a thread.
+const SILENCE: Duration = Duration::from_secs(15);
 /// A read counts only this soon after the open: the kernel reuses the addresses of file objects.
 /// Later reads are left to the Security log.
 const OPEN_IS_FRESH: Duration = Duration::from_secs(2);
@@ -106,6 +109,9 @@ struct Listener {
     opened: HashMap<u64, (u32, String, Instant)>,
     on_read: OnRead,
     on_process: OnProcess,
+    /// Decoys are reported as soon as they are opened.
+    reports: Option<Reports>,
+    heard: Arc<Mutex<Option<Instant>>>,
     #[cfg(test)]
     events: Arc<AtomicU64>,
 }
@@ -130,8 +136,15 @@ impl Listener {
             CREATE => {
                 let Some(object) = pointer(8) else { return };
                 let path = data.get(32..).and_then(|name| self.dos_path(name));
+                if let (Some(reports), Some(path)) = (&self.reports, &path) {
+                    let path_lower = path.to_lowercase();
+                    if self.list.read().unwrap().decoys.contains(&path_lower) {
+                        let options = data.get(20..24).map_or(0, |o| u32::from_le_bytes(o.try_into().unwrap()));
+                        reports.opened(pid, &path_lower, options);
+                    }
+                }
                 match path {
-                    Some(path) if self.list.read().unwrap().may_concern(&path.to_lowercase()) => {
+                    Some(path) if pid != std::process::id() && self.list.read().unwrap().may_concern(&path.to_lowercase()) => {
                         self.opened.insert(object, (pid, path, Instant::now()));
                     }
                     _ => {
@@ -173,14 +186,19 @@ impl Listener {
 
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let record = &*record;
+    let listener = &mut *(record.UserContext as *mut Listener);
+    *listener.heard.lock().unwrap() = Some(Instant::now());
     let pid = record.EventHeader.ProcessId;
     let descriptor = &record.EventHeader.EventDescriptor;
-    if record.UserData.is_null() || pid <= 4 || pid == std::process::id() {
+    if record.UserData.is_null() || pid <= 4 {
         return;
     }
     let data = std::slice::from_raw_parts(record.UserData as *const u8, record.UserDataLength as usize);
-    let listener = &mut *(record.UserContext as *mut Listener);
     let provider = &record.EventHeader.ProviderId;
+    // Of ourselves we only want to know what we open: a lock on a decoy has to let us pass.
+    if pid == std::process::id() && (provider.data1 != KERNEL_FILE.data1 || descriptor.Id != CREATE || listener.reports.is_none()) {
+        return;
+    }
     if provider.data1 != KERNEL_FILE.data1 {
         if let Some(event) = process_event(provider, descriptor.Id, pid, data) {
             (listener.on_process)(event);
@@ -227,6 +245,10 @@ fn properties() -> Properties {
     p
 }
 
+fn is_silent(started: Instant, heard: Option<Instant>, now: Instant) -> bool {
+    now.saturating_duration_since(heard.unwrap_or(started)) > SILENCE
+}
+
 fn stop_session(name: &str) {
     let mut p = properties();
     unsafe {
@@ -238,13 +260,21 @@ pub struct FileTrace {
     session: String,
     list: Arc<RwLock<WatchList>>,
     thread: Option<JoinHandle<()>>,
+    started: Instant,
+    heard: Arc<Mutex<Option<Instant>>>,
     #[cfg(test)]
     events: Arc<AtomicU64>,
 }
 
 impl FileTrace {
     /// Needs admin rights; `None` if Windows does not allow it.
-    pub fn start(session: &str, list: WatchList, on_read: OnRead, on_process: OnProcess) -> Option<Self> {
+    pub fn start(
+        session: &str,
+        list: WatchList,
+        on_read: OnRead,
+        on_process: OnProcess,
+        reports: Option<Reports>,
+    ) -> Option<Self> {
         // One left by a run that ended abruptly keeps the name taken.
         stop_session(session);
         let name = wide_null(session);
@@ -267,6 +297,7 @@ impl FileTrace {
             }
         }
         let list = Arc::new(RwLock::new(list));
+        let heard = Arc::new(Mutex::new(None));
         #[cfg(test)]
         let events = Arc::new(AtomicU64::new(0));
         let mut listener = Box::new(Listener {
@@ -275,6 +306,8 @@ impl FileTrace {
             opened: HashMap::new(),
             on_read,
             on_process,
+            reports,
+            heard: Arc::clone(&heard),
             #[cfg(test)]
             events: Arc::clone(&events),
         });
@@ -300,6 +333,8 @@ impl FileTrace {
             session: session.to_string(),
             list,
             thread: Some(thread),
+            started: Instant::now(),
+            heard,
             #[cfg(test)]
             events,
         };
@@ -312,9 +347,16 @@ impl FileTrace {
         }
     }
 
-    /// The session has ended, for example because another program stopped it.
+    /// The session has ended, for example because another program stopped it, or Windows accepts
+    /// it but passes nothing on. The latter does happen, and only silence shows it.
     pub fn is_dead(&self) -> bool {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
+            || is_silent(self.started, *self.heard.lock().unwrap(), Instant::now())
+    }
+
+    /// Reports do arrive.
+    pub fn hears(&self) -> bool {
+        self.heard.lock().unwrap().is_some() && !self.is_dead()
     }
 
     #[cfg(test)]
@@ -349,6 +391,8 @@ mod tests {
             opened: HashMap::new(),
             on_read: Box::new(move |pid, path, app| tx.send((pid, path.to_path_buf(), app)).unwrap()),
             on_process: Box::new(|_| {}),
+            reports: None,
+            heard: Arc::default(),
             events: Arc::default(),
         };
         (l, rx)
@@ -430,6 +474,7 @@ mod tests {
             list,
             Box::new(move |_, path, _| tx.send(path.to_path_buf()).unwrap()),
             Box::new(|_| {}),
+            None,
         )
         .expect("session");
         let mut noticed = Vec::new();
@@ -448,6 +493,16 @@ mod tests {
         drop(trace);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(noticed[0] && !noticed[4]);
+    }
+
+    #[test]
+    fn silence_counts_as_the_end() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert!(!is_silent(start, None, after(10)));
+        assert!(is_silent(start, None, after(16)));
+        assert!(!is_silent(start, Some(after(100)), after(110)));
+        assert!(is_silent(start, Some(after(100)), after(116)));
     }
 
     fn files_below(dir: &Path) -> Vec<PathBuf> {
@@ -476,6 +531,7 @@ mod tests {
                 r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
             }),
             Box::new(|_| {}),
+            None,
         )
         .expect("session");
         std::fs::write(dir.with_extension("ready"), "").unwrap();
@@ -513,6 +569,7 @@ mod tests {
                 r.evaluate_and_respond(&cfg, pid, None, path, "FileTrace", app);
             }),
             Box::new(|_| {}),
+            None,
         )
         .expect("session");
         let (before, start) = (cpu(), Instant::now());

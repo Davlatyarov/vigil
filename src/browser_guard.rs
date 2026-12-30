@@ -359,6 +359,7 @@ mod tests {
                     guard.look_at(&cfg, event, &responder);
                 }
             }),
+            None,
         )
         .expect("session");
         std::fs::write(profiles.with_extension("ready"), "").unwrap();

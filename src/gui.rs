@@ -153,6 +153,7 @@ enum UiAction {
     ToggleNotifications,
     ToggleMinimizeToTray,
     ToggleTrayIcon,
+    ToggleInstantFreeze,
     ToggleKernelAuditSetting,
     ToggleFreezeInProtectedApps,
     CreateDesktopShortcut,
@@ -1478,6 +1479,9 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         UiAction::ToggleTrayIcon => {
             ctx.update_config(|c| c.show_tray_icon = !c.show_tray_icon);
             crate::tray::apply_icon_setting(ctx);
+        }
+        UiAction::ToggleInstantFreeze => {
+            ctx.update_config(|c| c.instant_freeze = !c.instant_freeze);
         }
         UiAction::ToggleKernelAuditSetting => {
             ctx.update_config(|c| {

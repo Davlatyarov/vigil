@@ -1259,6 +1259,14 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         cfg.enable_notifications,
         UiAction::ToggleNotifications,
     );
+    y = ui.switch_row(
+        area,
+        y,
+        "Мгновенная заморозка у ловушек",
+        "Останавливать программу, пока она ещё открывает ловушку. Нужны права администратора",
+        cfg.instant_freeze,
+        UiAction::ToggleInstantFreeze,
+    );
 
     y = ui.heading(area, y + ui.s(12), "Язык");
     let (now, other, lang) = match cfg.language {
