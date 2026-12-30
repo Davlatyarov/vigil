@@ -18,7 +18,8 @@ jobs:
       MINGW_SHA256: 229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6
     defaults:
       run:
-        shell: pwsh
+        # Vigil starts Windows PowerShell, which does not find its modules below PowerShell 7.
+        shell: powershell
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,7 +31,7 @@ jobs:
           curl.exe -sSfL -o $zip "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$env:MINGW.zip"
           if ((Get-FileHash $zip).Hash -ne $env:MINGW_SHA256) { throw "wrong checksum" }
           tar.exe -xf $zip -C $env:RUNNER_TEMP
-          "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=$env:RUNNER_TEMP\$env:MINGW\bin\aarch64-w64-mingw32-clang.exe" >> $env:GITHUB_ENV
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=$env:RUNNER_TEMP\$env:MINGW\bin\aarch64-w64-mingw32-clang.exe" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
           rustup target add aarch64-pc-windows-gnullvm
           rustc -vV
 
@@ -41,6 +42,30 @@ jobs:
 
       - name: Tests
         run: cargo test --locked
+
+      # Does Windows itself log reads here? Without Vigil, to tell its faults from those of the computer.
+      - name: Audit log of this computer
+        if: always()
+        run: |
+          auditpol.exe /set "/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}" /success:enable
+          auditpol.exe /get "/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}"
+          wevtutil.exe gl Security
+          Get-Volume | Format-Table DriveLetter, FileSystemType, DriveType
+          foreach ($dir in "C:\vigil-audit", "D:\vigil-audit") {
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Set-Content "$dir\a.txt" "x"
+            $acl = Get-Acl "$dir\a.txt" -Audit
+            $acl.AddAuditRule((New-Object Security.AccessControl.FileSystemAuditRule("Everyone", "ReadData", "Success")))
+            Set-Acl "$dir\a.txt" $acl
+            powershell.exe -NoProfile -Command "[void][IO.File]::ReadAllBytes('$dir\a.txt')"
+            Start-Sleep 5
+            $found = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4663} -MaxEvents 50 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'vigil-audit' })
+            "${dir}: $($found.Count) events"
+            $found | Select-Object -First 1 | ForEach-Object Message
+          }
+          Get-WinEvent -LogName Security -MaxEvents 5 | Format-Table TimeCreated, Id
+          auditpol.exe /set "/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}" /success:disable
+          exit 0
 
       - name: Tests with administrator rights
         if: always()

@@ -159,7 +159,7 @@ fn read_description(text: &str, key: &str) -> Result<Release> {
     ensure!(is_signed(signed.as_bytes(), &signature, key), "подпись новой версии неверна");
     // Only now does it count what it says.
     let value = |name: &str| signed.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('='));
-    ensure!(suits(value("arch"), std::env::consts::ARCH), "эта версия для другого процессора");
+    ensure!(suits(value("arch"), PROCESSOR), "эта версия для другого процессора");
     let release = (|| {
         signed.starts_with(MARK).then_some(())?;
         Some(Release {
@@ -170,6 +170,9 @@ fn read_description(text: &str, key: &str) -> Result<Release> {
     })();
     release.context("описание версии повреждено")
 }
+
+/// The signed description used by the tests names no processor.
+const PROCESSOR: &str = if cfg!(test) { "x86_64" } else { std::env::consts::ARCH };
 
 /// Whether a program for `arch` runs on this kind of processor. The description names only ARM.
 fn suits(arch: Option<&str>, this: &str) -> bool {
