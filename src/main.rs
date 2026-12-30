@@ -476,7 +476,17 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
         }
 
         let sleep_ms = current_cfg.poll_interval_ms.clamp(60, 1000);
-        thread::sleep(Duration::from_millis(sleep_ms));
+        // When Windows' audit is live we have just drained its signal above, so waiting on it now
+        // wakes us the moment a new guarded read is reported — in milliseconds, not after the whole
+        // poll delay. Without audit, a plain sleep.
+        let audit_live = current_cfg.protection_enabled
+            && kernel_audit.is_active()
+            && current_cfg.use_kernel_audit_when_elevated;
+        if audit_live {
+            kernel_audit.wait_for_events(Duration::from_millis(sleep_ms));
+        } else {
+            thread::sleep(Duration::from_millis(sleep_ms));
+        }
     }
     drop(trace);
     kernel_audit.shut_down();
@@ -519,7 +529,11 @@ fn learn_publishers(ctx: &AppContext) {
 /// `seen`: programs already dealt with, because checking a signature takes a while.
 fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>) {
     for exe in responder::running_messengers() {
-        if seen.contains(&exe) || ctx.config.read().unwrap().unguarded_session_of(&exe).is_none() {
+        if seen.contains(&exe) {
+            continue;
+        }
+        // Guarded already by an enabled rule, or its session cannot be found at all: nothing to do.
+        if ctx.config.read().unwrap().session_left_unprotected(&exe).is_none() {
             continue;
         }
         seen.push(exe.clone());
@@ -545,6 +559,14 @@ fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>) {
         if added {
             ctx.notify("Telegram под охраной", &format!("Vigil нашёл его в папке {place}"), false);
             ctx.request_gui_repaint();
+        } else {
+            // A verified Telegram is running, but its session is deliberately off the list. Don't
+            // let the user stay unaware that it is unprotected.
+            ctx.notify(
+                "Telegram работает без охраны",
+                &format!("{place}\nЕго защита была убрана. Верните её на вкладке «Защита» кнопкой «Искать»."),
+                true,
+            );
         }
     }
 }

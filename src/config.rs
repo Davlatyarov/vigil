@@ -641,15 +641,45 @@ impl GuardConfig {
             .any(|r| normalize_path_key(&r.directory) == key && r.allowed_executables.contains(&exe))
     }
 
+    /// The real session folder of a running messenger: a portable copy keeps `tdata` next to its
+    /// exe, while a normal install keeps it in `%APPDATA%\<App> Desktop\tdata` — away from the exe
+    /// when the program is installed somewhere like `D:\Programs`. `appdata` is passed in so the
+    /// search can be tested without depending on the machine.
+    fn session_of_in(exe: &Path, appdata: Option<&Path>) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(r"TelegramForcePortable\tdata"));
+            candidates.push(dir.join("tdata"));
+        }
+        if let (Some(appdata), Some(stem)) = (appdata, exe.file_stem().and_then(|s| s.to_str())) {
+            candidates.push(appdata.join(format!("{stem} Desktop")).join("tdata"));
+        }
+        candidates.into_iter().find(|session| session.is_dir())
+    }
+
+    /// The real session folder of this running messenger, portable or in `%APPDATA%`.
+    pub fn session_of(exe: &Path) -> Option<PathBuf> {
+        Self::session_of_in(exe, std::env::var_os("APPDATA").map(PathBuf::from).as_deref())
+    }
+
     /// The session folder of this running messenger, if nobody guards it yet and the user has not
     /// taken it off the list.
     pub fn unguarded_session_of(&self, exe: &Path) -> Option<PathBuf> {
-        let dir = exe.parent()?;
-        let session = [dir.join("tdata"), dir.join(r"TelegramForcePortable\tdata")]
-            .into_iter()
-            .find(|session| session.is_dir())?;
+        let session = Self::session_of(exe)?;
         let removed = self.removed_by_user.contains(&normalize_path_key(&session));
         (!removed && !self.has_rule_for(&session)).then_some(session)
+    }
+
+    /// A running messenger whose real session no enabled rule covers right now — because the user
+    /// removed or switched it off. Returned so Vigil can warn instead of silently leaving it open.
+    pub fn session_left_unprotected(&self, exe: &Path) -> Option<PathBuf> {
+        let session = Self::session_of(exe)?;
+        let key = normalize_path_key(&session);
+        let guarded = self
+            .protected_apps
+            .iter()
+            .any(|r| r.enabled && normalize_path_key(&r.directory) == key);
+        (!guarded).then_some(session)
     }
 
     /// Starts to guard the session of a Telegram whose signature has been checked. It is allowed
@@ -1570,23 +1600,37 @@ mod tests {
         }
         let mut cfg = GuardConfig::bare_for_tests();
         let exe = |dir: &Path| dir.join("Telegram.exe");
-        assert_eq!(cfg.unguarded_session_of(&exe(&bare)), None);
+        // Nothing next to the exe and no %APPDATA% session -> not found.
+        let no_appdata = base.join("none");
+        assert_eq!(GuardConfig::session_of_in(&exe(&bare), Some(&no_appdata)), None);
+        // A normal install keeps its session in %APPDATA%\Telegram Desktop\tdata, away from the exe.
+        let appdata = base.join("appdata");
+        fs::create_dir_all(appdata.join(r"Telegram Desktop\tdata")).unwrap();
+        assert_eq!(
+            GuardConfig::session_of_in(&exe(&bare), Some(&appdata)),
+            Some(appdata.join(r"Telegram Desktop\tdata"))
+        );
+        // Portable copy: tdata sits next to the exe and wins over %APPDATA%.
         assert_eq!(
             cfg.unguarded_session_of(&exe(&portable)),
             Some(portable.join(r"TelegramForcePortable\tdata"))
         );
         let session = cfg.unguarded_session_of(&exe(&plain)).unwrap();
+        assert!(cfg.session_left_unprotected(&exe(&plain)).is_some(), "running, not guarded yet");
         assert!(cfg.guard_session(&exe(&plain), session.clone()));
         assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None, "guarded now");
+        assert_eq!(cfg.session_left_unprotected(&exe(&plain)), None, "guarded and on");
         assert!(cfg.protected_apps[0].enabled);
         // A file of that name without Telegram's signature is not let in.
         fs::write(exe(&plain), "not Telegram").unwrap();
         let low = exe(&plain).to_string_lossy().to_lowercase();
         assert!(!is_telegram(&exe(&plain)));
         assert!(!cfg.is_process_allowed(&low, &session.join("key_datas")));
-        // Taken off the list by the user: stays off.
+        // Taken off the list by the user: stays off, but a running copy is now flagged unprotected
+        // so the user can be warned instead of losing protection silently.
         cfg.remove_protected_app(0);
         assert_eq!(cfg.unguarded_session_of(&exe(&plain)), None);
+        assert!(cfg.session_left_unprotected(&exe(&plain)).is_some(), "removed -> warn");
         fs::remove_dir_all(&base).unwrap();
     }
 

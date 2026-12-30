@@ -122,6 +122,8 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("На ней нет подписи Telegram. Если вы ей доверяете, добавьте её на вкладке «Защита».", "It is not signed by Telegram. If you trust it, add it on the Protection tab."),
     ("Telegram под охраной", "Telegram is guarded"),
     ("Vigil нашёл его в папке {}", "Vigil found it in the folder {}"),
+    ("Telegram работает без охраны", "Telegram is running unprotected"),
+    ("Его защита была убрана. Верните её на вкладке «Защита» кнопкой «Искать».", "Its protection was removed. Restore it on the Protection tab with the Search button."),
     // Clipboard
     ("Всё спокойно, подмены не было", "All quiet, no address was swapped"),
     ("Подмена поймана на приманке ({}). Чужой адрес: {}", "A swap was caught with bait ({}). Foreign address: {}"),

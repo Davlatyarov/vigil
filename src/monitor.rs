@@ -591,6 +591,19 @@ impl KernelAuditWatcher {
 
         incidents
     }
+
+    /// Blocks for up to `timeout`, but wakes the instant Windows reports a new audited read, so the
+    /// backstop reacts in milliseconds rather than after the whole poll delay. Falls back to a plain
+    /// sleep when the audit subscription is not active. Safe to wait on only right after draining,
+    /// which resets the signal, so there is no busy-spin.
+    pub fn wait_for_events(&self, timeout: Duration) {
+        match (self.enabled, &self.subscription) {
+            (true, Some(sub)) => unsafe {
+                WaitForSingleObject(sub.signal, timeout.as_millis().min(u32::MAX as u128) as u32);
+            },
+            _ => std::thread::sleep(timeout),
+        }
+    }
 }
 
 unsafe fn render_event_xml(
