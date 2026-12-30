@@ -16,8 +16,8 @@
 
 </div>
 
-<p align="center"><img src="docs/images/overview-en.png" width="800" alt="The Vigil window: the computer is protected, the choice of response and the latest events"></p>
-<p align="center"><sub>The pictures show made-up examples, not real programs.</sub></p>
+<p align="center"><img src="docs/images/demo-en.gif" width="800" alt="Vigil stops a program that opened a decoy: the freeze, the notification and the Close it button in the journal"></p>
+<p align="center"><sub>A made-up example: the Vigil window is real, the malware is drawn. The pictures below show made-up examples too.</sub></p>
 
 A password stealer usually arrives with a “free” program, a cheat or a cracked game. Within seconds it copies browser passwords and cookies, the Telegram session, the Discord token and wallet files, and sends them to its owner. After that it often needs neither your password nor a text message code: the stolen session is already signed in.
 
@@ -161,6 +161,7 @@ The Overview page offers three responses:
 <details>
 <summary><b>Pictures of the other pages</b></summary>
 <br>
+<p align="center"><img src="docs/images/overview-en.png" width="800" alt="The Vigil window: the computer is protected, the choice of response and the latest events"></p>
 <p align="center"><img src="docs/images/decoys-en.png" width="800" alt="The Protection page: clipboard and decoy files"></p>
 <p align="center"><img src="docs/images/settings-en.png" width="800" alt="The Settings page"></p>
 </details>

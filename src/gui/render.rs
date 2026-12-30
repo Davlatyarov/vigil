@@ -1477,6 +1477,14 @@ mod tests {
                 status,
             });
         }
+        // The steps of the moving picture in the README: nothing yet, frozen, closed by the user.
+        if let Ok(step) = std::env::var("VIGIL_PREVIEW_STORY") {
+            let mut store = ctx.incidents.lock().unwrap();
+            store.records.truncate((step != "0") as usize);
+            if step == "2" {
+                store.records[0].status = IncidentStatus::Terminated;
+            }
+        }
         ctx.selected_incident_id.store(1, Ordering::Relaxed);
         (dir, ctx)
     }
