@@ -373,6 +373,17 @@ fn show_error(text: &str) {
     }
 }
 
+/// Asking Windows who has the guarded files open is by far the most expensive thing Vigil does, about
+/// 40 ms of processor time. It only matters for what the audit log and the kernel's reports miss,
+/// so it is done seldom while both are known to work, and all the time while the log does not.
+fn pause_between_polls(audit_covers: bool, trace_hears: bool) -> Duration {
+    match (audit_covers, trace_hears) {
+        (true, true) => Duration::from_secs(10),
+        (true, false) => Duration::from_secs(1),
+        (false, _) => Duration::ZERO,
+    }
+}
+
 fn run_protection_worker(ctx: Arc<AppContext>) {
     let mut responder = IncidentResponder::new(Some(Arc::clone(&ctx)));
 
@@ -419,16 +430,16 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
     let mut trace: Option<FileTrace> = None;
     let mut trace_started: Option<Instant> = None;
 
-    // With kernel audit Windows itself reports every read; polling is only a backstop then.
-    const BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
     const APP_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     let mut last_poll: Option<Instant> = None;
     let mut last_app_check: Option<Instant> = None;
     let mut browser_poll = BrowserPoll::default();
     let learner = Arc::clone(&ctx);
     thread::spawn(move || learn_publishers(&learner));
-    const FILE_LIST_INTERVAL: Duration = Duration::from_secs(10);
     let mut last_file_list = Some(Instant::now());
+    // Whether the guarded folders exist is asked on the disk, too much for every pass.
+    const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+    let mut last_sync: Option<Instant> = None;
     let is_due = |last: Option<Instant>, interval: Duration| {
         last.map_or(true, |at| at.elapsed() >= interval)
     };
@@ -444,17 +455,19 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 .store(kernel_audit.is_active(), Ordering::Relaxed);
         }
         if current_cfg.protection_enabled {
-            if is_due(last_file_list, FILE_LIST_INTERVAL) {
+            let use_audit =
+                kernel_audit.is_active() && current_cfg.use_kernel_audit_when_elevated;
+            let audit_covers = use_audit && kernel_audit.covers_everything();
+            let trace_hears = trace.as_ref().is_some_and(FileTrace::hears);
+            // The audit log and the kernel's reports go by folder; only the polling needs the files.
+            let list_age = Duration::from_secs(if audit_covers && trace_hears { 30 } else { 10 });
+            if is_due(last_file_list, list_age) {
                 last_file_list = Some(Instant::now());
                 ctx.refresh_targets();
             }
             let targets = ctx.targets.read().unwrap().clone();
 
-            let use_audit =
-                kernel_audit.is_active() && current_cfg.use_kernel_audit_when_elevated;
-            if !(use_audit && kernel_audit.covers_everything())
-                || is_due(last_poll, BACKSTOP_INTERVAL)
-            {
+            if is_due(last_poll, pause_between_polls(audit_covers, trace_hears)) {
                 last_poll = Some(Instant::now());
                 let check_apps = is_due(last_app_check, APP_CHECK_INTERVAL);
                 if check_apps {
@@ -487,8 +500,9 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                 (guard, trace, trace_started) = (None, None, None);
             }
             if use_audit {
+                let sync = is_due(last_sync, SYNC_INTERVAL);
                 match &trace {
-                    Some(trace) => trace.watch(WatchList::new(&current_cfg, &targets)),
+                    Some(trace) if sync => trace.watch(WatchList::new(&current_cfg, &targets)),
                     None if is_due(trace_started, TRACE_RETRY) => {
                         trace_started = Some(Instant::now());
                         guard = if wants_guard { start_guard(&responder) } else { None };
@@ -497,13 +511,16 @@ fn run_protection_worker(ctx: Arc<AppContext>) {
                             guard = None;
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
                 // Before the first report nobody may be made to wait either.
                 if let Some(guard) = guard.as_ref().filter(|_| trace.as_ref().is_some_and(FileTrace::hears)) {
                     guard.watch(&targets.canary_files);
                 }
-                kernel_audit.sync_watched_prefixes(&current_cfg, &targets);
+                if sync {
+                    last_sync = Some(Instant::now());
+                    kernel_audit.sync_watched_prefixes(&current_cfg, &targets);
+                }
                 kernel_audit.poll_security_events(&current_cfg, &mut responder);
             }
         } else if guard.is_some() {
