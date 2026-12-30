@@ -20,13 +20,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CLIPBOARDUPDATE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WM_USER, WNDCLASSW,
+    WM_TIMER, WM_USER, WNDCLASSW, SetTimer, KillTimer,
 };
 
 /// NIN_BALLOONUSERCLICK.
 const NOTIFICATION_CLICKED: u32 = WM_USER + 5;
 const WM_TRAYICON: u32 = WM_USER + 42;
 const TRAY_ICON_ID: u32 = 1;
+/// A notification needs the icon, so a switched-off icon comes back for this long.
+const WM_HIDE_ICON_LATER: u32 = WM_USER + 43;
+const HIDE_TIMER: usize = 1;
+const SHOWN_FOR_MS: u32 = if cfg!(test) { 1500 } else { 15_000 };
 
 const IDM_OPEN_APP: usize = 2001;
 const IDM_TOGGLE_SHIELD: usize = 2002;
@@ -84,12 +88,14 @@ pub fn init_system_tray(ctx: Arc<AppContext>, show_startup_toast: bool) -> Resul
 
         ctx.tray_hwnd.store(hwnd as isize, Ordering::SeqCst);
         let _ = AddClipboardFormatListener(hwnd);
-        add_or_restore_tray_icon(&ctx, hwnd);
+        if wants_icon(&ctx) {
+            add_or_restore_tray_icon(&ctx, hwnd);
+        }
 
         if show_startup_toast {
             ctx.notify(
                 "Vigil включён",
-                "Защита работает. Чтобы открыть окно, нажмите на значок возле часов.",
+                how_to_open(&ctx, "Защита работает. Чтобы открыть окно, нажмите на значок возле часов.", "Защита работает. Чтобы открыть окно, запустите Vigil ещё раз."),
                 false,
             );
         }
@@ -103,11 +109,38 @@ pub fn remove_system_tray(ctx: &AppContext) {
     if raw != 0 {
         unsafe {
             let _ = RemoveClipboardFormatListener(raw as HWND);
-            let mut nid: NOTIFYICONDATAW = zeroed();
-            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = raw as HWND;
-            nid.uID = TRAY_ICON_ID;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
+            delete_icon(raw as HWND);
+        }
+    }
+}
+
+unsafe fn delete_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+fn wants_icon(ctx: &AppContext) -> bool {
+    ctx.config.read().map(|c| c.show_tray_icon).unwrap_or(true)
+}
+
+/// The text that fits: there may be no icon to click.
+pub fn how_to_open(ctx: &AppContext, with_icon: &'static str, without: &'static str) -> &'static str {
+    if wants_icon(ctx) { with_icon } else { without }
+}
+
+/// Shows or hides the icon after the setting was changed.
+pub fn apply_icon_setting(ctx: &AppContext) {
+    let raw = ctx.tray_hwnd.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            if wants_icon(ctx) {
+                add_or_restore_tray_icon(ctx, raw as HWND);
+            } else {
+                delete_icon(raw as HWND);
+            }
         }
     }
 }
@@ -153,6 +186,11 @@ pub fn send_tray_notification(ctx: &AppContext, title: &str, body: &str, is_warn
     }
     let tip = format_tooltip(ctx);
     unsafe {
+        if !wants_icon(ctx) {
+            add_or_restore_tray_icon(ctx, raw as HWND);
+            // Only the thread of the window can set its timer.
+            PostMessageW(raw as HWND, WM_HIDE_ICON_LATER, 0, 0);
+        }
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = raw as HWND;
@@ -232,7 +270,7 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if Some(&msg) == TASKBAR_CREATED_MSG.get() && msg != 0 {
-        if let Some(ctx) = TRAY_CTX.get() {
+        if let Some(ctx) = TRAY_CTX.get().filter(|ctx| wants_icon(ctx)) {
             add_or_restore_tray_icon(ctx, hwnd);
         }
         return 0;
@@ -242,6 +280,18 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_CLIPBOARDUPDATE => {
             if let Some(ctx) = TRAY_CTX.get() {
                 ctx.clipper.on_clipboard_update(ctx);
+            }
+            0
+        }
+        WM_HIDE_ICON_LATER => {
+            // Starts anew with every notification.
+            SetTimer(hwnd, HIDE_TIMER, SHOWN_FOR_MS, None);
+            0
+        }
+        WM_TIMER if wparam == HIDE_TIMER => {
+            KillTimer(hwnd, HIDE_TIMER);
+            if TRAY_CTX.get().is_some_and(|ctx| !wants_icon(ctx)) {
+                delete_icon(hwnd);
             }
             0
         }
@@ -441,5 +491,63 @@ pub fn mode_label_ru(m: ResponseMode) -> &'static str {
         ResponseMode::Alert => "только сообщать",
         ResponseMode::Suspend => "замораживать",
         ResponseMode::Terminate => "завершать",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, MSG, PM_REMOVE};
+
+    fn icon_is_there(hwnd: HWND) -> bool {
+        unsafe {
+            let mut id: NOTIFYICONIDENTIFIER = zeroed();
+            id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as u32;
+            id.hWnd = hwnd;
+            id.uID = TRAY_ICON_ID;
+            Shell_NotifyIconGetRect(&id, &mut zeroed()) == 0
+        }
+    }
+
+    /// Lets the window work until the icon is there, or gone. Returns whether that happened.
+    fn becomes(hwnd: HWND, there: bool, within: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < within {
+            unsafe {
+                let mut msg: MSG = zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if icon_is_there(hwnd) == there {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "shows an icon next to the clock and a notification"]
+    fn a_hidden_icon_comes_back_only_for_a_notification() {
+        let dir = std::env::temp_dir().join(format!("vigil-tray-{}", std::process::id()));
+        let ctx = AppContext::new(dir.clone(), dir.join("config.toml"), crate::config::GuardConfig::bare_for_tests(), Default::default());
+        let hwnd = init_system_tray(Arc::clone(&ctx), false).unwrap();
+        let soon = Duration::from_secs(3);
+        assert!(becomes(hwnd, true, soon), "shown by default");
+        ctx.config.write().unwrap().show_tray_icon = false;
+        apply_icon_setting(&ctx);
+        assert!(becomes(hwnd, false, soon), "switched off");
+        refresh_tray_tooltip(&ctx);
+        assert!(!icon_is_there(hwnd), "a new tooltip does not bring it back");
+        send_tray_notification(&ctx, "Проверка Vigil", "Это проверка самого Vigil, а не настоящая угроза", false);
+        assert!(becomes(hwnd, true, soon), "needed for the notification");
+        assert!(becomes(hwnd, false, soon), "gone afterwards");
+        ctx.config.write().unwrap().show_tray_icon = true;
+        apply_icon_setting(&ctx);
+        assert!(becomes(hwnd, true, soon), "switched on again");
+        remove_system_tray(&ctx);
     }
 }

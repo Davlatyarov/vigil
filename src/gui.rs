@@ -151,6 +151,7 @@ enum UiAction {
     ToggleAdminAutostart,
     ToggleNotifications,
     ToggleMinimizeToTray,
+    ToggleTrayIcon,
     ToggleKernelAuditSetting,
     ToggleFreezeInProtectedApps,
     CreateDesktopShortcut,
@@ -1060,7 +1061,11 @@ unsafe extern "system" fn gui_wnd_proc(
                     if !ctx.first_close_notified.swap(true, Ordering::Relaxed) {
                         ctx.notify(
                             "Vigil работает в фоне",
-                            "Окно скрыто, защита продолжает работать. Значок находится возле часов.",
+                            crate::tray::how_to_open(
+                                ctx,
+                                "Окно скрыто, защита продолжает работать. Значок находится возле часов.",
+                                "Окно скрыто, защита продолжает работать. Чтобы открыть его, запустите Vigil ещё раз.",
+                            ),
                             false,
                         );
                     }
@@ -1107,15 +1112,19 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
     let m_report = wide_text("Сообщить автору");
     let m_del = wide_text("Удалить запись");
 
-    AppendMenuW(hmenu, MF_STRING, 1, m_wl.as_ptr());
-    AppendMenuW(hmenu, MF_STRING, 2, m_wl_run.as_ptr());
-    AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+    if !rec.own_test {
+        AppendMenuW(hmenu, MF_STRING, 1, m_wl.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, 2, m_wl_run.as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+    }
     AppendMenuW(hmenu, MF_STRING, 3, m_exp.as_ptr());
     if rec.status == IncidentStatus::Suspended || rec.status == IncidentStatus::AlertOnly {
         AppendMenuW(hmenu, MF_STRING, 4, m_kill.as_ptr());
     }
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(hmenu, MF_STRING, 6, m_report.as_ptr());
+    if !rec.own_test {
+        AppendMenuW(hmenu, MF_STRING, 6, m_report.as_ptr());
+    }
     AppendMenuW(hmenu, MF_STRING, 5, m_del.as_ptr());
 
     let mut pt: POINT = zeroed();
@@ -1321,7 +1330,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
             reveal_in_explorer(&path);
         }
         UiAction::ReportIncident(rec_id) => {
-            let rec = ctx.incidents.lock().ok().and_then(|s| s.records.iter().find(|r| r.id == rec_id).cloned());
+            let rec = ctx.incidents.lock().ok().and_then(|s| s.records.iter().find(|r| r.id == rec_id && !r.own_test).cloned());
             let Some(report) = rec.map(|rec| Report::new(&rec)) else {
                 return;
             };
@@ -1453,6 +1462,10 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::ToggleMinimizeToTray => {
             ctx.update_config(|c| c.minimize_to_tray = !c.minimize_to_tray);
+        }
+        UiAction::ToggleTrayIcon => {
+            ctx.update_config(|c| c.show_tray_icon = !c.show_tray_icon);
+            crate::tray::apply_icon_setting(ctx);
         }
         UiAction::ToggleKernelAuditSetting => {
             ctx.update_config(|c| {

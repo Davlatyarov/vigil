@@ -37,6 +37,8 @@ pub struct AppContext {
     pub update_note: Mutex<String>,
     /// Changed decoys the user has been told about.
     told_changed: Mutex<Vec<PathBuf>>,
+    /// Programs of our own checks. As long as we keep them, Windows gives their PIDs to nobody else.
+    own_tests: Mutex<Vec<std::process::Child>>,
 }
 
 impl AppContext {
@@ -67,7 +69,28 @@ impl AppContext {
             update_asked: AtomicBool::new(false),
             update_note: Mutex::new("Новая версия ещё не искалась".to_string()),
             told_changed: Mutex::new(Vec::new()),
+            own_tests: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Starts the harmless program of a check.
+    pub fn spawn_own_test(&self, args: &[&str]) {
+        use std::os::windows::process::CommandExt;
+        // Locked before it starts, so that it cannot be caught before we know it.
+        let mut tests = self.own_tests.lock().unwrap();
+        let child = Command::new("powershell.exe")
+            .creation_flags(0x0800_0000)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        tests.extend(child);
+    }
+
+    /// Goes by the process itself and not by its name, which a thief could take as well.
+    pub fn is_own_test(&self, pid: u32) -> bool {
+        self.own_tests.lock().unwrap().iter().any(|child| child.id() == pid)
     }
 
     pub fn update_config<F: FnOnce(&mut GuardConfig)>(&self, mutator: F) {
@@ -202,8 +225,8 @@ impl AppContext {
             return;
         };
 
+        let ctx = Arc::clone(self);
         std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
             let escaped = decoy_file.to_string_lossy().replace('\'', "''");
             let ps_cmd = format!(
                 "$fs = [System.IO.File]::Open('{escaped}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); \
@@ -211,20 +234,7 @@ impl AppContext {
                  $fs.Close()"
             );
 
-            let _ = Command::new("powershell.exe")
-                .creation_flags(0x0800_0000)
-                .args([
-                    "-WindowStyle",
-                    "Hidden",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &ps_cmd,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            ctx.spawn_own_test(&["-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &ps_cmd]);
         });
     }
 
@@ -330,4 +340,24 @@ pub fn wide_null(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
+}
+
+#[cfg(test)]
+mod own_test_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_program_we_started_counts_as_our_check() {
+        let dir = std::env::temp_dir().join(format!("vigil-own-test-{}", std::process::id()));
+        let ctx = AppContext::new(dir.clone(), dir.join("config.toml"), GuardConfig::bare_for_tests(), Default::default());
+        let args = ["-NoProfile", "-NonInteractive", "-Command", "exit"];
+        let mut stranger = Command::new("powershell.exe").args(args).stdin(Stdio::null()).spawn().unwrap();
+        ctx.spawn_own_test(&args);
+        let ours = ctx.own_tests.lock().unwrap()[0].id();
+        assert!(ctx.is_own_test(ours));
+        assert!(!ctx.is_own_test(stranger.id()), "a program with the same name");
+        let _ = stranger.wait();
+        let _ = ctx.own_tests.lock().unwrap()[0].wait();
+        assert!(ctx.is_own_test(ours), "late event from a check that is over");
+    }
 }

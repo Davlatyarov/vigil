@@ -191,6 +191,7 @@ mod tests {
             category: category.into(),
             detector: "test".into(),
             process_started: 0,
+            own_test: false,
             status,
             related: Vec::new(),
         }

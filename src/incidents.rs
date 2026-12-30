@@ -45,10 +45,22 @@ pub struct IncidentRecord {
     /// Creation time of the process (FILETIME ticks); 0 if unknown or saved by an older version.
     #[serde(default)]
     pub process_started: u64,
+    /// Caught during a check that the user started in Vigil: nothing bad has happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_test: bool,
     pub status: IncidentStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedProcess>,
 }
+
+impl IncidentRecord {
+    /// What the lists show.
+    pub fn category_shown(&self) -> &str {
+        if self.own_test { OWN_TEST } else { &self.category }
+    }
+}
+
+pub const OWN_TEST: &str = "Проверка Vigil";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct IncidentStore {
@@ -134,5 +146,24 @@ pub fn classify_target_category(target_path: &Path) -> String {
         "Защита сессий браузера".to_string()
     } else {
         "Защита программы".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_journal_of_an_older_version_is_read_and_the_mark_is_kept() {
+        let old = "[[records]]\nid = 1\ntimestamp = \"t\"\npid = 5\nprocess_name = \"a.exe\"\nprocess_path = \"a\"\n\
+                   target_path = \"b\"\ncategory = \"c\"\ndetector = \"d\"\nstatus = \"Suspended\"\n";
+        let mut store: IncidentStore = toml::from_str(old).unwrap();
+        assert!(!store.records[0].own_test);
+        assert!(!toml::to_string_pretty(&store).unwrap().contains("own_test"));
+        store.records[0].own_test = true;
+        store.records[0].status = IncidentStatus::ActionFailed("x".into());
+        store.records[0].related.push(RelatedProcess { pid: 1, started: 2, name: "n".into() });
+        let again: IncidentStore = toml::from_str(&toml::to_string_pretty(&store).unwrap()).unwrap();
+        assert!(again.records[0].own_test);
     }
 }

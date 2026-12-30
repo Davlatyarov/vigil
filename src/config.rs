@@ -90,6 +90,9 @@ pub struct GuardConfig {
     pub enable_notifications: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// Without it the icon next to the clock comes only for as long as a notification.
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
 
     #[serde(default = "default_true")]
     pub anti_clipper_enabled: bool,
@@ -162,6 +165,7 @@ impl Default for GuardConfig {
             use_kernel_audit_when_elevated: true,
             enable_notifications: true,
             minimize_to_tray: true,
+            show_tray_icon: true,
             anti_clipper_enabled: true,
             decoy_wallets: true,
             decoy_credentials: true,

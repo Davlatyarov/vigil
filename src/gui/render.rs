@@ -956,7 +956,7 @@ fn overview(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (R
         let sw = ui.c.text_width(&label, ui.f.small).min(ui.s(150));
         let sr = RectI::new(right - sw, r.y, sw + ui.s(2), r.h);
         ui.text(&label, sr, ui.f.small, status_color(&rec.status));
-        let sub = format!("{}, {}", rec.category, rec.timestamp);
+        let sub = format!("{}, {}", rec.category_shown(), rec.timestamp);
         ui.two_lines(r, sr.x - ui.s(12), &rec.process_name, &sub);
         ui.hit(r, UiAction::OpenIncident(rec.id));
         ry += ui.s(60);
@@ -1133,7 +1133,7 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         let mut x = r.x + ui.s(16);
         for (text, w, font, color) in [
             (rec.process_name.as_str(), name_w, ui.f.body, TEXT),
-            (rec.category.as_str(), cat_w, ui.f.small, TEXT_MID),
+            (rec.category_shown(), cat_w, ui.f.small, if rec.own_test { ACCENT } else { TEXT_MID }),
             (rec.status.label_ru().as_str(), status_w, ui.f.small, status_color(&rec.status)),
             (rec.timestamp.as_str(), time_w, ui.f.small, TEXT_DIM),
         ] {
@@ -1153,7 +1153,9 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         let del = RectI::new(r.x + r.w - ui.s(44), r.y + ui.s(8), ui.s(32), ui.s(32));
         ui.icon_button(del, I_DELETE, UiAction::DeleteSingleIncident(rec.id));
         let mut head = format!("{}, PID {}", rec.process_name, rec.pid);
-        if !rec.related.is_empty() {
+        if rec.own_test {
+            head = "Это проверка самого Vigil, а не настоящая угроза".to_string();
+        } else if !rec.related.is_empty() {
             let mut names: Vec<&str> = rec.related.iter().map(|p| p.name.as_str()).collect();
             names.dedup();
             head += &format!(" и вместе с ней: {}", names.join(", "));
@@ -1173,15 +1175,19 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
             exe_path: rec.process_path.clone(),
             relaunch,
         };
-        let mut buttons = vec![
-            ("Доверять", Style::Normal, trust(false)),
-            ("Доверять и запустить", Style::Normal, trust(true)),
-            ("Показать в папке", Style::Normal, UiAction::RevealIncidentFile(rec.process_path.clone())),
-        ];
+        let mut buttons = Vec::new();
+        // Our checks use PowerShell. Trusting it would let thieves in who use it as well.
+        if !rec.own_test {
+            buttons.push(("Доверять", Style::Normal, trust(false)));
+            buttons.push(("Доверять и запустить", Style::Normal, trust(true)));
+        }
+        buttons.push(("Показать в папке", Style::Normal, UiAction::RevealIncidentFile(rec.process_path.clone())));
         if matches!(rec.status, IncidentStatus::Suspended | IncidentStatus::AlertOnly) {
             buttons.push(("Завершить", Style::Danger, UiAction::KillIncidentPid(rec.id)));
         }
-        buttons.push(("Сообщить автору", Style::Normal, UiAction::ReportIncident(rec.id)));
+        if !rec.own_test {
+            buttons.push(("Сообщить автору", Style::Normal, UiAction::ReportIncident(rec.id)));
+        }
         let mut bx = x;
         for (label, style, act) in buttons {
             let bw = ui.button_width(label);
@@ -1204,7 +1210,7 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         area,
         y,
         "Запускать вместе с Windows",
-        "Программа стартует свёрнутой, значок появится возле часов",
+        "Программа стартует свёрнутой и сразу охраняет",
         admin_autostart || is_autostart_enabled(),
         if installed { UiAction::ToggleAdminAutostart } else { UiAction::ToggleAutostart },
     );
@@ -1220,10 +1226,16 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
     }
     for (title, desc, on, act) in [
         (
-            "Оставлять в трее при закрытии окна",
+            "Продолжать работу при закрытии окна",
             "Крестик прячет окно, защита продолжает работать",
             cfg.minimize_to_tray,
             UiAction::ToggleMinimizeToTray,
+        ),
+        (
+            "Значок возле часов",
+            "Без него окно открывается ярлыком или из меню «Пуск». Защита работает, уведомления приходят",
+            cfg.show_tray_icon,
+            UiAction::ToggleTrayIcon,
         ),
     ] {
         y = ui.switch_row(area, y, title, desc, on, act);
@@ -1446,6 +1458,7 @@ mod tests {
                 detector: "Restart Manager".into(),
                 process_started: 0,
                 related: Vec::new(),
+                own_test: i % 3 == 1,
                 status,
             });
         }

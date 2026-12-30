@@ -1,6 +1,6 @@
 use crate::config::{is_admin_only, GuardConfig, ResponseMode};
 use crate::signature::{self, Signature};
-use crate::incidents::{classify_target_category, IncidentRecord, IncidentStatus, RelatedProcess};
+use crate::incidents::{classify_target_category, IncidentRecord, IncidentStatus, RelatedProcess, OWN_TEST};
 use crate::state::AppContext;
 use crate::tray::send_ephemeral_toast;
 use std::collections::{HashMap, HashSet};
@@ -178,6 +178,7 @@ impl IncidentResponder {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| resolved_path.to_string());
         let status_label = status.label_ru();
+        let own_test = self.ctx.as_ref().is_some_and(|c| c.is_own_test(pid));
 
         let rec = IncidentRecord {
             id: 0,
@@ -189,6 +190,7 @@ impl IncidentResponder {
             category: category.to_string(),
             detector: detector_source.to_string(),
             process_started: started,
+            own_test,
             status: status.clone(),
             related: related.clone(),
         };
@@ -204,7 +206,8 @@ impl IncidentResponder {
 
         let (category_shown, status_shown) = (crate::lang::t(category), crate::lang::t(&status_label));
         let log_line = format!(
-            "[{timestamp}] [INCIDENT] [{detector_source}] {category_shown}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_shown}\n{}",
+            "[{timestamp}] [INCIDENT] [{detector_source}] {}{category_shown}\n  -> Target:  {}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {status_shown}\n{}",
+            if own_test { "[TEST] " } else { "" },
             target_file.display(),
             related.iter().map(|p| format!("  -> Also:    {} (PID {})\n", p.name, p.pid)).collect::<String>()
         );
@@ -212,7 +215,9 @@ impl IncidentResponder {
             let _ = file.write_all(log_line.as_bytes());
         }
 
-        let toast_title = if status == IncidentStatus::AlertOnly {
+        let toast_title = if own_test {
+            OWN_TEST
+        } else if status == IncidentStatus::AlertOnly {
             "Подозрительная программа"
         } else {
             "Поймана подозрительная программа"

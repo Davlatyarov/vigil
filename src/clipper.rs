@@ -1,14 +1,12 @@
 use crate::config::GuardConfig;
-use crate::incidents::{IncidentRecord, IncidentStatus};
+use crate::incidents::{IncidentRecord, IncidentStatus, OWN_TEST};
 use crate::responder::{
     format_local_timestamp, query_process_identity, query_process_image_path, respond_to_process,
 };
 use crate::state::AppContext;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,6 +24,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 const CF_UNICODETEXT_VAL: u32 = 13;
+/// What our own check puts in the place of the user's address.
+const TEST_WALLET: &str = "0xDEAD00009999888877776666555544443333BEEF";
 
 #[derive(Clone)]
 struct TrustedCryptoCopy {
@@ -381,29 +381,18 @@ impl ClipperShield {
         let _ = write_clipboard_text(tray, demo_user_wallet);
         ctx.request_gui_repaint();
 
+        let ctx = Arc::clone(ctx);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(280));
             // Simulated background clipper using WinForms Clipboard (sets real HWND owner on its PID)
             // and staying alive briefly so Vigil can inspect and terminate its process!
-            let ps_clipper = "Add-Type -AssemblyName System.Windows.Forms; \
-                              [System.Windows.Forms.Clipboard]::SetText('0xDEAD00009999888877776666555544443333BEEF'); \
-                              Start-Sleep -Seconds 6";
+            let ps_clipper = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 [System.Windows.Forms.Clipboard]::SetText('{TEST_WALLET}'); \
+                 Start-Sleep -Seconds 6"
+            );
 
-            let _ = Command::new("powershell.exe")
-                .creation_flags(0x0800_0000)
-                .args([
-                    "-Sta",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    ps_clipper,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            ctx.spawn_own_test(&["-Sta", "-WindowStyle", "Hidden", "-NoProfile", "-NonInteractive", "-Command", &ps_clipper]);
         });
     }
 }
@@ -448,6 +437,8 @@ fn record_and_neutralize_clipper(
         )
     };
 
+    // Windows does not always tell who wrote to the clipboard.
+    let own_test = ctx.is_own_test(pid) || (pid == 0 && attacker_wallet == TEST_WALLET);
     let timestamp = format_local_timestamp();
     let status_label = status.label_ru();
 
@@ -461,6 +452,7 @@ fn record_and_neutralize_clipper(
         category: category.clone(),
         detector: "AntiClipperWM".to_string(),
         process_started: started,
+        own_test,
         related: Vec::new(),
         status,
     };
@@ -469,7 +461,8 @@ fn record_and_neutralize_clipper(
     let (what, detail, action) =
         (crate::lang::t(&category), crate::lang::t(&target_desc), crate::lang::t(&status_label));
     let log_line = format!(
-        "[{timestamp}] [ANTI-CLIPPER] {what}\n  -> Detail:  {detail}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {action}\n"
+        "[{timestamp}] [ANTI-CLIPPER] {}{what}\n  -> Detail:  {detail}\n  -> PID:     {pid}\n  -> Process: {resolved_path}\n  -> Action:  {action}\n",
+        if own_test { "[TEST] " } else { "" }
     );
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = f.write_all(log_line.as_bytes());
@@ -489,7 +482,7 @@ fn record_and_neutralize_clipper(
 
     crate::tray::refresh_tray_tooltip(ctx);
     ctx.notify(
-        "Остановлена подмена адреса кошелька",
+        if own_test { OWN_TEST } else { "Остановлена подмена адреса кошелька" },
         &format!(
             "Процесс: {proc_short} (PID {pid})\nЧужой адрес: {}\n{status_label}",
             abbreviate_secret(attacker_wallet)
