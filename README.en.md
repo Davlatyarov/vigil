@@ -6,7 +6,10 @@ Vigil keeps foreign programs from quietly reading your passwords, sessions and w
 
 ## Download
 
-`Vigil-Setup.exe` is on the [releases](https://github.com/Davlatyarov/vigil/releases/latest) page.
+There are two installers on the [releases](https://github.com/Davlatyarov/vigil/releases/latest) page:
+
+- `Vigil-Setup.exe` for ordinary computers with an Intel or AMD processor. If you are not sure, take this one.
+- `Vigil-Setup-ARM64.exe` for computers with Windows on ARM, such as those with Snapdragon. This version is a trial: it has passed automatic tests on real ARM hardware, but nobody has used it day to day yet.
 
 The file does not carry a paid publisher's signature yet, so Windows may warn about an unknown program. Download Vigil only from here.
 
@@ -22,7 +25,7 @@ A program that touches a decoy or data that is not its own is **frozen**. It sta
 
 ## Installation
 
-You need Windows 10 or 11 (64-bit) and an administrator account. Start `Vigil-Setup.exe` and confirm.
+You need 64-bit Windows 10 or 11 (on ARM only Windows 11 has been tested) and an administrator account. Start the installer and confirm.
 
 When you open the window, Vigil looks for a new version on GitHub. It installs it once you close the window. It only accepts files signed by its author. You can switch this off in the settings, where you can also change the language.
 
