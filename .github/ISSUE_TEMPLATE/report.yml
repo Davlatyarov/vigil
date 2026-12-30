@@ -1,0 +1,46 @@
+name: A program Vigil stopped / Программа, которую остановил Vigil
+description: Tell the author about a false alarm or a thief. / Сообщить автору об ошибке или о воре.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping to improve Vigil! Everyone can see this page. Do not add passwords, wallet addresses or malware.
+
+        Спасибо, что помогаете улучшить Vigil! Эту страницу видят все. Не добавляйте пароли, адреса кошельков и вирусы.
+  - type: input
+    id: vigil
+    attributes:
+      label: Vigil
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows
+  - type: input
+    id: program
+    attributes:
+      label: Program / Программа
+    validations:
+      required: true
+  - type: input
+    id: signature
+    attributes:
+      label: Signature / Подпись
+  - type: input
+    id: place
+    attributes:
+      label: Where it lies / Где лежит
+  - type: input
+    id: touched
+    attributes:
+      label: What it touched / Что тронула
+  - type: input
+    id: action
+    attributes:
+      label: What Vigil did / Что сделал Vigil
+  - type: textarea
+    id: comment
+    attributes:
+      label: Comment / Комментарий
+      description: What were you doing when it happened? / Что вы делали, когда это случилось?

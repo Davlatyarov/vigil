@@ -1272,7 +1272,7 @@ fn detect_steam_root() -> Option<PathBuf> {
     None
 }
 
-fn query_reg_value(key: &str, value_name: &str) -> Option<String> {
+pub fn query_reg_value(key: &str, value_name: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("reg.exe")
         .creation_flags(0x0800_0000)

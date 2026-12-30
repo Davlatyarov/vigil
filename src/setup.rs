@@ -38,16 +38,21 @@ pub fn is_installed_copy(base_dir: &Path) -> bool {
     base_dir.to_string_lossy().eq_ignore_ascii_case(&install_dir().to_string_lossy())
 }
 
+const READ_AND_RUN: &str = "0x1200a9;;;BU";
+
 /// Settings, journal and the list of decoys are for administrators only: they say where the decoys
 /// are. Everybody may still start the program and see what is in the folder.
 pub fn close_to_others(dir: &Path) -> std::io::Result<()> {
-    const READ_AND_RUN: &str = "0x1200a9;;;BU";
     crate::sacl::set_access(dir, &format!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;{READ_AND_RUN})"), true)?;
     let exe = dir.join("Vigil.exe");
     if exe.exists() {
-        crate::sacl::set_access(&exe, &format!("D:(A;;{READ_AND_RUN})"), false)?;
+        let_others_read(&exe)?;
     }
     Ok(())
+}
+
+pub fn let_others_read(file: &Path) -> std::io::Result<()> {
+    crate::sacl::set_access(file, &format!("D:(A;;{READ_AND_RUN})"), false)
 }
 
 /// A fresh download: neither installed nor used from this folder before.
@@ -220,7 +225,8 @@ pub fn create_shortcut(link: &Path, exe: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Files that Vigil keeps in its folder, besides those with a changing ending.
-const OWN_FILES: [&str; 10] = [
+const OWN_FILES: [&str; 11] = [
+    crate::report::LINK,
     crate::ledger::FILE_NAME,
     "config.toml",
     "incidents.toml",

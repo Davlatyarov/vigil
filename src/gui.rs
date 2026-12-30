@@ -4,6 +4,8 @@ use crate::decoys::Answer;
 use crate::canvas::{trim_process_working_set, Pose, RectI, RendererCache};
 use crate::config::ResponseMode;
 use crate::incidents::{IncidentRecord, IncidentStatus};
+use crate::lang::t;
+use crate::report::{Kind, Report};
 use crate::responder::{control_process, ProcessAction};
 use crate::state::{
     load_brand_icon, open_folder_in_explorer, reveal_in_explorer, wide_null, wide_text, AppContext,
@@ -138,6 +140,7 @@ enum UiAction {
         relaunch: bool,
     },
     DeleteSingleIncident(u64),
+    ReportIncident(u64),
 
     // Whitelist
     AddWhitelistExe,
@@ -1101,6 +1104,7 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
     ));
     let m_exp = wide_text("Показать в папке");
     let m_kill = wide_text("Завершить");
+    let m_report = wide_text("Сообщить автору");
     let m_del = wide_text("Удалить запись");
 
     AppendMenuW(hmenu, MF_STRING, 1, m_wl.as_ptr());
@@ -1111,6 +1115,7 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
         AppendMenuW(hmenu, MF_STRING, 4, m_kill.as_ptr());
     }
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+    AppendMenuW(hmenu, MF_STRING, 6, m_report.as_ptr());
     AppendMenuW(hmenu, MF_STRING, 5, m_del.as_ptr());
 
     let mut pt: POINT = zeroed();
@@ -1147,6 +1152,7 @@ unsafe fn show_incident_right_click_menu(hwnd: HWND, rec: &IncidentRecord) {
         3 => handle_ui_action(hwnd, UiAction::RevealIncidentFile(rec.process_path.clone())),
         4 => handle_ui_action(hwnd, UiAction::KillIncidentPid(rec.id)),
         5 => handle_ui_action(hwnd, UiAction::DeleteSingleIncident(rec.id)),
+        6 => handle_ui_action(hwnd, UiAction::ReportIncident(rec.id)),
         _ => {}
     }
 }
@@ -1313,6 +1319,18 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
         }
         UiAction::RevealIncidentFile(path) => {
             reveal_in_explorer(&path);
+        }
+        UiAction::ReportIncident(rec_id) => {
+            let rec = ctx.incidents.lock().ok().and_then(|s| s.records.iter().find(|r| r.id == rec_id).cloned());
+            let Some(report) = rec.map(|rec| Report::new(&rec)) else {
+                return;
+            };
+            if let Some(kind) = ask_about_report(hwnd, &report) {
+                match report.open(kind, &ctx.base_dir) {
+                    Ok(()) => set_flash_message("Спасибо! Страница открывается в браузере"),
+                    Err(e) => set_flash_message(&format!("Не получилось: {e}")),
+                }
+            }
         }
         UiAction::KillIncidentPid(rec_id) => {
             let res = control_incident_process(ctx, rec_id, ProcessAction::Terminate);
@@ -1645,6 +1663,33 @@ fn ask_about_claimed_file(owner: HWND, path: &Path) -> Option<Answer> {
     match unsafe { MessageBoxW(owner, question.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
         IDYES => Some(Answer::MineRename),
         IDNO => Some(Answer::MineKeep),
+        _ => None,
+    }
+}
+
+/// Shows what the author will get. `None` if the user would rather not.
+fn ask_about_report(owner: HWND, report: &Report) -> Option<Kind> {
+    let question = [
+        &t("Помогите улучшить Vigil! По таким сообщениям автор исправляет ошибки и учит Vigil замечать новых воров."),
+        "\n\n",
+        &report.text(),
+        "\n",
+        &t("Вашего имени, путей и содержимого файлов здесь нет."),
+        "\n\n",
+        &t("Откроется страница GitHub с этим текстом. Там его можно поправить, а отправите вы сами. После отправки его увидят все. Нужен аккаунт GitHub."),
+        "\n\n",
+        &t("• «Да»: программа честная, остановлена зря"),
+        "\n",
+        &t("• «Нет»: похоже на вора"),
+        "\n",
+        &t("• «Отмена»: не сообщать"),
+    ]
+    .concat();
+    // Already in the right language; the names in it are not to be translated.
+    let (question, title) = (wide_null(&question), wide_text("Сообщить автору"));
+    match unsafe { MessageBoxW(owner, question.as_ptr(), title.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
+        IDYES => Some(Kind::Mistake),
+        IDNO => Some(Kind::Thief),
         _ => None,
     }
 }

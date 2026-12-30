@@ -30,6 +30,8 @@ Once a day Vigil looks for a new version on GitHub and installs it. It only acce
 
 Open the journal, right-click the entry and choose what to do. Trust only programs you know: they may then open every guarded file.
 
+Help to improve Vigil: the “Tell the author” button of an entry prepares a report without your personal data. You see it before it is sent.
+
 ## What Vigil cannot do
 
 - Find and remove viruses.

@@ -1181,6 +1181,7 @@ fn journal(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
         if matches!(rec.status, IncidentStatus::Suspended | IncidentStatus::AlertOnly) {
             buttons.push(("Завершить", Style::Danger, UiAction::KillIncidentPid(rec.id)));
         }
+        buttons.push(("Сообщить автору", Style::Normal, UiAction::ReportIncident(rec.id)));
         let mut bx = x;
         for (label, style, act) in buttons {
             let bw = ui.button_width(label);

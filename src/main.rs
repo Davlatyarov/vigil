@@ -14,6 +14,7 @@ mod incidents;
 mod lang;
 mod ledger;
 mod monitor;
+mod report;
 mod responder;
 mod sacl;
 mod setup;

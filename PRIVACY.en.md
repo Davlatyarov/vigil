@@ -8,4 +8,5 @@
 - Text in the clipboard is checked on your computer. If a wallet address was swapped, the foreign address goes into the journal.
 - The journal holds the time, the name and path of the stopped program, and the file it opened. It lies in `C:\Program Files\Vigil`, and you can clear it in Vigil.
 - When Vigil checks the signature of a program, Windows may download the publisher's certificate. Windows does this itself, and Vigil passes on nothing about you.
+- The “Tell the author” button in the journal sends nothing by itself. It shows a text without your name, paths or the content of files and, if you agree, opens a GitHub page with it. GitHub gets the text when the page opens; others see it only if you press the button to submit it there.
 - When you remove Vigil, the settings and the journal are deleted.
