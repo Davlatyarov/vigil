@@ -113,8 +113,8 @@ fn message(text: &str, kind: u32) -> i32 {
 /// The terms, and what Vigil knows about the user.
 pub fn show_terms() {
     inform(match Lang::current() {
-        Lang::Ru => include_str!("../LICENSE.txt"),
-        Lang::En => include_str!("../LICENSE.en.txt"),
+        Lang::Ru => include_str!("../assets/terms.txt"),
+        Lang::En => include_str!("../assets/terms.en.txt"),
     });
 }
 

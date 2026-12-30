@@ -109,6 +109,7 @@ struct Decoy {
 }
 
 /// Where the decoys go; replaceable in tests.
+#[derive(Clone)]
 pub struct Homes {
     pub main: PathBuf,
     pub documents: Option<PathBuf>,
@@ -207,8 +208,47 @@ pub fn give_up(ledger_file: &Path, folder: &Path) {
 
 /// Brings the decoys on disk in line with the settings. `ledger_file` remembers where they are.
 pub fn deploy(cfg: &GuardConfig, homes: &Homes, ledger_file: &Path) -> io::Result<Deployed> {
-    let seed = current_user_sid().unwrap_or_default();
-    ledger::with(ledger_file, |ledger| deploy_with(cfg, homes, &seed, ledger))
+    let former = current_user_sid().unwrap_or_default();
+    let seed = ledger::secret(ledger_file).unwrap_or_else(|| former.clone());
+    ledger::with(ledger_file, |ledger| {
+        if let Some(before) = ledger.move_main(&clean_win_path(&homes.main)) {
+            clear_listed(&before, ledger);
+        }
+        if seed != former {
+            remove_predictable(homes, &former);
+        }
+        deploy_with(cfg, homes, &seed, ledger)
+    })
+}
+
+/// Up to version 2.11 the decoys were drawn from the number of the Windows user, which every
+/// program can ask for.
+fn remove_predictable(homes: &Homes, sid: &str) {
+    for decoy in all_decoys(sid) {
+        let Some(home) = homes.get(decoy.place) else {
+            continue;
+        };
+        for name in root_names(sid, decoy.place, decoy.root) {
+            // The main folder itself stays, even if it is empty for a moment.
+            let first = if name.is_empty() { decoy.name.split('\\').next().unwrap_or("") } else { &name };
+            remove_if_ours(&decoy.placed_in(&home.join(&name)), &home.join(first));
+        }
+        let first = if decoy.root.is_empty() { decoy.file.split('\\').next().unwrap_or("") } else { decoy.root };
+        remove_if_ours(&decoy.formerly_in(&home.join(decoy.root)), &home.join(first));
+    }
+}
+
+/// Removes the decoys in `dir` that are on the list, unless somebody has changed them.
+fn clear_listed(dir: &Path, ledger: &mut Ledger) {
+    for path in ledger.all_placed().into_iter().filter(|path| path.starts_with(dir)) {
+        if ledger.is_as_placed(&path) {
+            if fs::remove_file(&path).is_err() {
+                continue;
+            }
+            remove_empty_dirs(&path, dir);
+        }
+        ledger.forget(&path);
+    }
 }
 
 /// What the user says about a changed decoy.
@@ -492,18 +532,29 @@ pub fn former_main_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(MAIN_DIR)
 }
 
-/// Where the main decoys go: into the user's own folder, where thieves look.
-pub fn default_main_dir() -> PathBuf {
-    let seed = current_user_sid().unwrap_or_default();
+fn main_dirs(seed: &str) -> Vec<PathBuf> {
     let former = former_main_dir();
-    let roots: Vec<PathBuf> = first_in_line(&MAIN_NAMES, &seed, "main folder").iter().map(|n| former.with_file_name(n)).collect();
-    let decoys = all_decoys(&seed);
-    let main: Vec<&Decoy> = decoys.iter().filter(|d| d.place == Place::Main).collect();
-    choose_root(&roots, &main, &Ledger::default()).unwrap_or(former)
+    first_in_line(&MAIN_NAMES, seed, "main folder").iter().map(|name| former.with_file_name(name)).collect()
+}
+
+/// Where the main decoys went up to version 2.11: every program could work it out.
+pub fn predictable_main_dirs() -> Vec<PathBuf> {
+    current_user_sid().map(|sid| main_dirs(&sid)).unwrap_or_default()
+}
+
+/// Where the main decoys go: into the user's own folder, where thieves look. Another one each time.
+pub fn default_main_dir() -> PathBuf {
+    let predictable = predictable_main_dirs();
+    (0..20)
+        .filter_map(|_| ledger::random_secret())
+        .flat_map(|seed| main_dirs(&seed))
+        .find(|dir| !predictable.contains(dir) && fs::symlink_metadata(dir).is_err())
+        .unwrap_or_else(former_main_dir)
 }
 
 /// Takes the main decoys out of a folder that is no longer used for them.
-pub fn withdraw_main(dir: &Path) {
+pub fn withdraw_main(dir: &Path, ledger_file: &Path) {
+    ledger::with(ledger_file, |ledger| clear_listed(&clean_win_path(dir), ledger));
     let seed = current_user_sid().unwrap_or_default();
     for decoy in all_decoys(&seed).iter().filter(|d| d.place == Place::Main) {
         remove_if_ours(&decoy.placed_in(dir), dir);
@@ -543,7 +594,7 @@ fn write_filled(file: &mut File, decoy: &Decoy) -> io::Result<()> {
     if left > 0 {
         // Drawn from what differs between computers, so that it cannot be searched for.
         let seed = decoy.modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let block = Random::new(&seed.to_string(), &decoy.file).bytes(1 << 16);
+        let block = Random::simple(&seed.to_string(), &decoy.file).bytes(1 << 16);
         let block = if decoy.file.ends_with(".txt") { as_text(&block) } else { block };
         while left > 0 {
             let part = left.min(block.len() as u64);
@@ -784,11 +835,21 @@ const WORDS: [&str; 64] = [
     "village", "zebra",
 ];
 
-/// Not for secrets: the content only has to look random and be the same every time.
+/// The same numbers every time for the same seed and label.
 struct Random(u64);
 
 impl Random {
+    /// Whoever has read one decoy can work out its number, but not the seed or another number.
     fn new(seed: &str, label: &str) -> Self {
+        if seed.starts_with("S-1-") {
+            return Self::simple(seed, label);
+        }
+        let hash = crate::update::sha256(format!("{seed}\0{label}").as_bytes());
+        Self(u64::from_le_bytes(hash[..8].try_into().unwrap()))
+    }
+
+    /// Can be turned back into the seed. For the decoys up to version 2.11, and for filling.
+    fn simple(seed: &str, label: &str) -> Self {
         let bytes = seed.bytes().chain([0]).chain(label.bytes());
         Self(bytes.fold(0xcbf2_9ce4_8422_2325, |hash, b| {
             (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -948,7 +1009,12 @@ fn all_decoys(seed: &str) -> Vec<Decoy> {
     let mut fillings: Vec<(&str, &str, u64, u64)> = Vec::new();
     let mut add = |group, place, root: &'static str, file: &str, make: &dyn Fn(&mut Random) -> Vec<u8>| {
         let mut r = Random::new(seed, &format!("{root}/{file}"));
-        let (modified, content) = (r.date(), make(&mut r));
+        let (mut modified, content) = (r.date(), make(&mut r));
+        // Few real files are dated to the full second. Up to version 2.11 all decoys were.
+        if !seed.starts_with("S-1-") {
+            let part = Random::new(seed, &format!("fraction of {root}/{file}")).below(10_000_000);
+            modified += Duration::from_nanos(100 * part as u64);
+        }
         let mut other_names = file_names(seed, place, root, file);
         let name = other_names.remove(0);
         list.push(Decoy { group, place, root, file: file.to_string(), name, other_names, content, filling: 0, former_filling: 0, modified });
@@ -1117,6 +1183,15 @@ mod tests {
         assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
     }
 
+    /// SHA-256 of "A", a zero byte and "B", taken from another program.
+    #[test]
+    fn numbers_come_from_a_hash_that_cannot_be_turned_back() {
+        let expected = [0x76, 0xfe, 0x39, 0x25, 0xc7, 0x16, 0x73, 0x17];
+        assert_eq!(Random::new("A", "B").0.to_le_bytes(), expected);
+        assert_ne!(Random::new("A", "B").0, Random::simple("A", "B").0);
+        assert_eq!(Random::new("S-1-5", "B").0, Random::simple("S-1-5", "B").0);
+    }
+
     /// As if Vigil had never been here before.
     fn deploy_seeded(cfg: &GuardConfig, homes: &Homes, seed: &str) -> io::Result<Deployed> {
         deploy_with(cfg, homes, seed, &mut Ledger::default())
@@ -1187,6 +1262,76 @@ mod tests {
         let deployed = deploy_with(&cfg, &homes, "A", &mut ledger).unwrap();
         assert!(deployed.changed.is_empty() && deployed.files.contains(&path));
         assert_ne!(fs::read(&path).unwrap(), b"of an earlier version");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn all_files(dir: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        entries.flat_map(|p| if p.is_dir() { all_files(&p) } else { vec![p] }).collect()
+    }
+
+    #[test]
+    fn nobody_can_work_out_where_the_decoys_are() {
+        let (a, homes_a, cfg) = setup("secret-a");
+        let (b, homes_b, _) = setup("secret-b");
+        let (list_a, list_b) = (a.join(ledger::FILE_NAME), b.join(ledger::FILE_NAME));
+        let first = deploy(&cfg, &homes_a, &list_a).unwrap().files;
+        let other = deploy(&cfg, &homes_b, &list_b).unwrap().files;
+        let personal = |base: &Path, files: &[PathBuf]| -> Vec<PathBuf> {
+            let inside = files.iter().filter_map(|f| f.strip_prefix(base).ok());
+            inside.filter(|f| ["Documents", "Desktop", "Downloads"].iter().any(|d| f.starts_with(d))).map(Path::to_path_buf).collect()
+        };
+        assert_ne!(personal(&a, &first), personal(&b, &other));
+        let sid = current_user_sid().unwrap();
+        let by_sid: Vec<_> = all_decoys(&sid).iter().map(|d| d.modified).collect();
+        assert!(first.iter().chain(&other).all(|f| !by_sid.contains(&fs::metadata(f).unwrap().modified().unwrap())));
+
+        // The list is damaged: the second copy knows the same decoys.
+        fs::write(&list_a, "damaged").unwrap();
+        deploy(&cfg, &homes_b, &list_b).unwrap(); // So that it is read again.
+        let again = deploy(&cfg, &homes_a, &list_a).unwrap();
+        assert!(again.files == first && again.changed.is_empty());
+        assert_eq!(ledger::secret(&list_a).unwrap().len(), 32);
+        for base in [a, b] {
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+
+    #[test]
+    fn predictable_decoys_make_way_for_secret_ones() {
+        let (base, homes, cfg) = setup("predictable");
+        let list = base.join(ledger::FILE_NAME);
+        let sid = current_user_sid().unwrap();
+        // With the list that belongs to them, and without it.
+        for listed in [true, false] {
+            let _ = fs::remove_file(&list);
+            let _ = fs::remove_file(base.join("decoys.toml.bak"));
+            ledger::with(&base.join("another"), |_| ());
+            let old = if listed {
+                ledger::with(&list, |ledger| deploy_with(&cfg, &homes, &sid, ledger)).unwrap()
+            } else {
+                deploy_seeded(&cfg, &homes, &sid).unwrap()
+            };
+            let mine = homes.desktop.clone().unwrap().join("mine.txt");
+            fs::write(&mine, "the user's own").unwrap();
+            let new = deploy(&cfg, &homes, &list).unwrap();
+            assert!(new.changed.is_empty() && new.files.len() == old.files.len());
+            let ours = |f: &PathBuf| *f != mine && !f.to_string_lossy().contains("decoys.toml");
+            let mut left: Vec<_> = all_files(&base).into_iter().filter(ours).collect();
+            let mut files = new.files.clone();
+            left.sort();
+            files.sort();
+            assert_eq!(left, files, "listed: {listed}");
+            assert!(mine.exists());
+
+            // Another main folder: the decoys move, and nothing stays behind.
+            let moved = Homes { main: base.join("Elsewhere"), ..homes.clone() };
+            deploy(&cfg, &moved, &list).unwrap();
+            assert!(!homes.main.exists());
+            for file in all_files(&base) {
+                fs::remove_file(file).unwrap();
+            }
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1485,7 +1630,7 @@ mod tests {
         deploy_seeded(&cfg, &homes, &seed).unwrap();
         let mine = main_decoy(&homes, &seed, "exodus_seed.txt").with_file_name("mine.txt");
         fs::write(&mine, "the user's own").unwrap();
-        withdraw_main(&homes.main);
+        withdraw_main(&homes.main, &base.join(ledger::FILE_NAME));
         assert_eq!(fs::read_dir(&homes.main).unwrap().count(), 1);
         assert_eq!(fs::read_dir(mine.parent().unwrap()).unwrap().count(), 1);
         fs::remove_dir_all(&base).unwrap();

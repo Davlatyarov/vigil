@@ -4,6 +4,12 @@
 
 Vigil keeps foreign programs from quietly reading your passwords, sessions and wallets on Windows. It adds to an antivirus and does not replace one.
 
+## Download
+
+`Vigil-Setup.exe` is on the [releases](https://github.com/Davlatyarov/vigil-releases/releases/latest) page.
+
+The file does not carry a paid publisher's signature yet, so Windows may warn about an unknown program. Download Vigil only from here.
+
 ## What it does
 
 - **Guards the data of your programs.** It finds Telegram, Discord, Steam, Chrome, Edge, Firefox, Yandex Browser, Brave, Opera, FileZilla, Bitwarden, Exodus, Electrum and others by itself. You can add your own.
@@ -29,10 +35,11 @@ Open the journal, right-click the entry and choose what to do. Trust only progra
 - Find and remove viruses.
 - Notice malicious code inside the browser or messenger itself, or fake extensions.
 - Protect against a program that already has administrator rights and switches the protection off.
+- Fool someone who has studied Vigil and looks for its decoys. Their names, dates and content differ on every computer and cannot be worked out, but similar names can be guessed.
 - Guard several users of one computer: it protects the one who installed it.
 
 ## Removal
 
 Windows Settings → Apps → Vigil → Uninstall. The program, decoys, journal and scheduled task disappear, and the Windows settings go back to what they were.
 
-Terms: [LICENSE.en.txt](LICENSE.en.txt). Your data: [PRIVACY.en.md](PRIVACY.en.md).
+The code is open under the [GNU GPL, version 3](LICENSE); in short: [terms](assets/terms.en.txt). How to report a vulnerability: [SECURITY.md](SECURITY.md). To build it, run `build.ps1`; the notes for developers are in Russian. Your data: [PRIVACY.en.md](PRIVACY.en.md).

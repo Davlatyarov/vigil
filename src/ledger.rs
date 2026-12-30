@@ -1,8 +1,10 @@
 //! Which decoys Vigil has put where. Without this a changed decoy could not be told from a file
 //! of the user, and changing one would be enough to switch it off.
 
+use crate::storage::{with_suffix, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +13,13 @@ pub const FILE_NAME: &str = "decoys.toml";
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Everything about the decoys is drawn from this. Only administrators can read it, so nobody
+    /// can work out where they are, although the program is no secret.
+    #[serde(default)]
+    secret: String,
+    /// Where the main decoys are.
+    #[serde(default)]
+    main: PathBuf,
     /// Files the user has claimed: no decoy goes there again.
     #[serde(default)]
     kept: Vec<PathBuf>,
@@ -25,7 +34,7 @@ pub struct Ledger {
 struct Entry {
     path: PathBuf,
     size: u64,
-    /// Seconds since 1970; decoys have no fractions.
+    /// Seconds since 1970, without the fraction.
     date: u64,
 }
 
@@ -86,6 +95,12 @@ impl Ledger {
         self.given_up.retain(|p| !same(p, folder));
     }
 
+    /// Remembers the main folder and returns the one before, if it was another.
+    pub fn move_main(&mut self, to: &Path) -> Option<PathBuf> {
+        let before = std::mem::replace(&mut self.main, to.to_path_buf());
+        (!before.as_os_str().is_empty() && !same(&before, to)).then_some(before)
+    }
+
     pub fn keep(&mut self, path: &Path) {
         self.forget(path);
         if !self.is_kept(path) {
@@ -101,16 +116,44 @@ static CURRENT: Mutex<Option<(PathBuf, Ledger)>> = Mutex::new(None);
 pub fn with<T>(file: &Path, work: impl FnOnce(&mut Ledger) -> T) -> T {
     let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     if !current.as_ref().is_some_and(|(of, _)| of == file) {
-        let stored = fs::read_to_string(file).ok().and_then(|text| toml::from_str(&text).ok());
+        let read = |file: &Path| fs::read_to_string(file).ok().and_then(|text| toml::from_str(&text).ok());
+        let stored = read(file).or_else(|| read(&with_suffix(file, ".bak")));
         *current = Some((file.to_path_buf(), stored.unwrap_or_default()));
     }
     let (_, ledger) = current.as_mut().unwrap();
     let before = ledger.clone();
     let result = work(ledger);
     if *ledger != before {
-        if let Ok(text) = toml::to_string(ledger) {
-            let _ = crate::storage::write_atomic(file, &text);
-        }
+        let _ = save(ledger, file);
     }
     result
+}
+
+/// Without the list nobody would find the decoys again, so there is a second copy.
+fn save(ledger: &Ledger, file: &Path) -> io::Result<()> {
+    let text = toml::to_string(ledger).map_err(io::Error::other)?;
+    write_atomic(file, &text)?;
+    write_atomic(&with_suffix(file, ".bak"), &text)
+}
+
+/// What the decoys of this computer are drawn from; made up when it is needed first. `None` if it
+/// cannot be kept: the decoys would be others at every start.
+pub fn secret(file: &Path) -> Option<String> {
+    with(file, |ledger| {
+        if ledger.secret.is_empty() {
+            let new = Ledger { secret: random_secret()?, ..ledger.clone() };
+            save(&new, file).ok()?;
+            *ledger = new;
+        }
+        Some(ledger.secret.clone())
+    })
+}
+
+pub fn random_secret() -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    (status == 0).then(|| bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

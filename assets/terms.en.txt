@@ -1,10 +1,12 @@
 Terms of use for Vigil
 
-1. Vigil is free. You may use it at home and at work, on any number of computers.
-2. You may pass the installer on to others, unchanged and free of charge. You may not sell Vigil, change it or present it as your own.
+1. Vigil is free, and its code is open. You may use it at home and at work, on any number of computers.
+2. You may study, change and pass on Vigil under the GNU GPL, version 3. Whoever passes on a changed version has to open its code on the same terms.
 3. Vigil comes "as is", without warranty. It lowers the risk of data theft but does not rule it out, and it does not replace an antivirus or backups.
 4. Vigil may also stop a harmless program. As far as the law allows, the author is not liable for damage from the use of Vigil.
 5. You can stop using it at any time: remove Vigil in the Windows settings.
+
+This is a short summary. The full text of the license: https://www.gnu.org/licenses/gpl-3.0.html
 
 Your data
 

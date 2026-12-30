@@ -1,4 +1,4 @@
-use crate::decoys::{default_main_dir, former_main_dir, MAIN_DIR, OLD_MAIN_DIR};
+use crate::decoys::{default_main_dir, former_main_dir, predictable_main_dirs, MAIN_DIR, OLD_MAIN_DIR};
 use crate::lang::Lang;
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use crate::signature::{self, Signature};
@@ -776,11 +776,11 @@ impl GuardConfig {
         }
         let backup = with_suffix(path, ".bak");
         let error = match Self::read(path) {
-            Ok((mut cfg, raw)) => {
+            Ok((mut cfg, raw, moved)) => {
                 if fs::read_to_string(&backup).ok().as_deref() != Some(raw.as_str()) {
                     let _ = write_atomic(&backup, &raw);
                 }
-                if cfg.scan_and_sync_installed_apps() > 0 {
+                if cfg.scan_and_sync_installed_apps() > 0 || moved {
                     let _ = cfg.save(path);
                 }
                 return Ok(cfg);
@@ -789,7 +789,7 @@ impl GuardConfig {
         };
 
         let (mut cfg, what) = match Self::read(&backup) {
-            Ok((cfg, _)) => (cfg, "Загружены последние рабочие настройки."),
+            Ok((cfg, ..)) => (cfg, "Загружены последние рабочие настройки."),
             Err(_) => (Self::default(), "Загружены настройки по умолчанию."),
         };
         let kept = set_aside_broken(path);
@@ -802,7 +802,8 @@ impl GuardConfig {
         Ok(cfg)
     }
 
-    fn read(path: &Path) -> Result<(Self, String)> {
+    /// The settings, their text, and whether the decoys got another folder, which has to be saved.
+    fn read(path: &Path) -> Result<(Self, String, bool)> {
         let mut raw = fs::read_to_string(path);
         for _ in 0..5 {
             // Bad text will not get better, but a file held by another program will.
@@ -818,7 +819,10 @@ impl GuardConfig {
         if cfg.canary_dir.file_name().is_some_and(|name| name == OLD_MAIN_DIR) {
             cfg.canary_dir.set_file_name(MAIN_DIR);
         }
-        if cfg.canary_dir == Path::new(MAIN_DIR) || cfg.canary_dir == former_main_dir() {
+        let moved = cfg.canary_dir == Path::new(MAIN_DIR)
+            || cfg.canary_dir == former_main_dir()
+            || predictable_main_dirs().contains(&cfg.canary_dir);
+        if moved {
             cfg.canary_dir = default_main_dir();
         }
         // Parts of paths were accepted once and matched far too much.
@@ -842,7 +846,7 @@ impl GuardConfig {
                 *key = normalize_path_key(&dir);
             }
         }
-        Ok((cfg, raw))
+        Ok((cfg, raw, moved))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1399,7 +1403,7 @@ mod tests {
         cfg.removed_by_user = vec![r"c:\x\opera software\opera stable\network".into(), r"c:\my\network".into()];
         cfg.save(&path).unwrap();
 
-        let (cfg, _) = GuardConfig::read(&path).unwrap();
+        let (cfg, ..) = GuardConfig::read(&path).unwrap();
         let new = &cfg.protected_apps[0];
         assert_eq!(new.directory, Path::new(r"C:\X\Google\Chrome\User Data"));
         assert_eq!(new.name, "Google Chrome — Пароли и Куки");

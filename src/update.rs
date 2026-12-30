@@ -20,7 +20,7 @@ use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_SHA256_ALG_HANDLE,
 };
 
-const SOURCE: &str = "https://github.com/Davlatyarov/vigil/releases/latest/download/";
+const SOURCE: &str = "https://github.com/Davlatyarov/vigil-releases/releases/latest/download/";
 const DESCRIPTION: &str = "update.txt";
 const PROGRAM: &str = "Vigil-Setup.exe";
 /// The public half of the key, as two numbers of 32 bytes each.
@@ -177,7 +177,7 @@ fn to_hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hash = [0u8; 32];
     let status = unsafe {
         BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, data.as_ptr(), data.len() as u32, hash.as_mut_ptr(), 32)

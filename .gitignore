@@ -13,3 +13,4 @@
 # Decoys are generated at start-up. Reading them triggers Vigil.
 /Backups/
 /canary_decoys/
+*.vigilkey
