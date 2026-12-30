@@ -1430,6 +1430,7 @@ mod tests {
                 allowed_executables: exes.into_iter().map(String::from).collect(),
             });
         }
+        cfg.response_mode = crate::config::ResponseMode::Suspend;
         cfg.user_exclusions = vec![r"C:\Tools\rustyfiles\rustyfiles.exe".into()];
         let targets = WatchedTargets {
             canary_files: vec![PathBuf::new(); 10],
@@ -1444,12 +1445,17 @@ mod tests {
         let mut ctx = AppContext::new(dir.clone(), dir.join("config.toml"), cfg, targets);
         let ctx_mut = Arc::get_mut(&mut ctx).unwrap();
         ctx_mut.is_elevated = std::env::var("VIGIL_PREVIEW_ADMIN").is_ok();
-        for (i, status) in [
-            IncidentStatus::Terminated,
-            IncidentStatus::Suspended,
-            IncidentStatus::AlertOnly,
-            IncidentStatus::UnfrozenTrusted,
-            IncidentStatus::ActionFailed("нет доступа".into()),
+        let cfg_english = std::env::var("VIGIL_PREVIEW_ENGLISH").is_ok();
+        // Also shown in the README, so the programs are made up.
+        let home = r"C:\Users\Example";
+        for (i, (exe, target, category, status)) in [
+            (r"\Downloads\free_skins.exe", r"\Desktop\Old wallets\wallet seed.txt", "Ловушка: криптокошелёк", IncidentStatus::Suspended),
+            (r"\AppData\Local\Temp\setup_crack.exe", r"\AppData\Local\Google\Chrome\User Data\Default\Login Data", "Защита сессий браузера", IncidentStatus::Suspended),
+            (r"\AppData\Local\Example Backup\backup.exe", r"\AppData\Roaming\FileZilla\sitemanager.xml", "Защита программы", IncidentStatus::UnfrozenTrusted),
+            (r"\AppData\Roaming\update_service.exe", r"\AppData\Roaming\Telegram Desktop\tdata\key_datas", "Защита сессии Telegram", IncidentStatus::Terminated),
+            (r"\Downloads\test.exe", r"\Documents\Private\passwords.txt", "Ловушка: пароли и токены", IncidentStatus::Suspended),
+            (r"\Downloads\cleaner.exe", r"\AppData\Roaming\discord\Local Storage\leveldb\000005.ldb", "Защита токена Discord", IncidentStatus::AlertOnly),
+            (r"\Downloads\miner.exe", r"\AppData\Roaming\Exodus\exodus.wallet\seed.seco", "Защита криптокошелька", IncidentStatus::ActionFailed(if cfg_english { "access denied" } else { "нет доступа" }.into())),
         ]
         .into_iter()
         .cycle()
@@ -1458,20 +1464,20 @@ mod tests {
         {
             ctx.incidents.lock().unwrap().records.push(IncidentRecord {
                 id: i as u64 + 1,
-                timestamp: "2026-12-27 21:03:11".into(),
-                pid: 4120 + i as u32,
-                process_name: ["powershell.exe", "nvcontainer.exe", "updater_service.exe"][i % 3].into(),
-                process_path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
-                target_path: r"C:\Users\Example\AppData\Roaming\FileZilla\sitemanager.xml".into(),
-                category: "Защита сессии Telegram".into(),
-                detector: "Restart Manager".into(),
+                timestamp: format!("2026-12-27 {}:{:02}:11", 21 - i, 47 - 3 * i),
+                pid: 4120 + 36 * i as u32,
+                process_name: exe.rsplit('\\').next().unwrap().into(),
+                process_path: format!("{home}{exe}"),
+                target_path: format!("{home}{target}"),
+                category: category.into(),
+                detector: "InstantFreeze".into(),
                 process_started: 0,
                 related: Vec::new(),
-                own_test: i % 3 == 1,
+                own_test: i % 7 == 4,
                 status,
             });
         }
-        ctx.selected_incident_id.store(3, Ordering::Relaxed);
+        ctx.selected_incident_id.store(1, Ordering::Relaxed);
         (dir, ctx)
     }
 
