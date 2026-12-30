@@ -23,8 +23,15 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 
 const SOURCE: &str = "https://github.com/Davlatyarov/vigil/releases/latest/download/";
+/// Each kind of processor has its own program. Versions up to 2.14 know only the first pair of names.
+#[cfg(not(target_arch = "aarch64"))]
 const DESCRIPTION: &str = "update.txt";
+#[cfg(not(target_arch = "aarch64"))]
 const PROGRAM: &str = "Vigil-Setup.exe";
+#[cfg(target_arch = "aarch64")]
+const DESCRIPTION: &str = "update-arm64.txt";
+#[cfg(target_arch = "aarch64")]
+const PROGRAM: &str = "Vigil-Setup-ARM64.exe";
 /// The public half of the key, as two numbers of 32 bytes each.
 const KEY: &str = include_str!("../assets/update-key.txt");
 
@@ -152,6 +159,7 @@ fn read_description(text: &str, key: &str) -> Result<Release> {
     ensure!(is_signed(signed.as_bytes(), &signature, key), "подпись новой версии неверна");
     // Only now does it count what it says.
     let value = |name: &str| signed.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+    ensure!(suits(value("arch"), std::env::consts::ARCH), "эта версия для другого процессора");
     let release = (|| {
         signed.starts_with(MARK).then_some(())?;
         Some(Release {
@@ -161,6 +169,11 @@ fn read_description(text: &str, key: &str) -> Result<Release> {
         })
     })();
     release.context("описание версии повреждено")
+}
+
+/// Whether a program for `arch` runs on this kind of processor. The description names only ARM.
+fn suits(arch: Option<&str>, this: &str) -> bool {
+    arch == (this == "aarch64").then_some("arm64")
 }
 
 /// Into the folder of Vigil, which only administrators can write to.
@@ -368,6 +381,12 @@ mod tests {
         // Signed, but by somebody else.
         assert!(read_description(&good, KEY).is_err());
         assert_eq!(from_hex(KEY.trim()).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_program_for_another_processor_is_refused() {
+        assert!(suits(None, "x86_64") && suits(Some("arm64"), "aarch64"));
+        assert!(!suits(Some("arm64"), "x86_64") && !suits(None, "aarch64") && !suits(Some("x"), "aarch64"));
     }
 
     #[test]

@@ -171,7 +171,10 @@ fn windows_version() -> String {
     .filter(|build| build.parse::<u32>().is_ok());
     match build {
         // Windows 11 still calls itself 10 there.
-        Some(build) => format!("{} ({build})", if build.parse::<u32>().unwrap_or(0) >= 22000 { 11 } else { 10 }),
+        Some(build) => {
+            let name = if build.parse::<u32>().unwrap_or(0) >= 22000 { 11 } else { 10 };
+            format!("{name} ({build}){}", if cfg!(target_arch = "aarch64") { " ARM64" } else { "" })
+        }
         None => "?".to_string(),
     }
 }

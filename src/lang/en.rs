@@ -51,6 +51,7 @@ pub const TEXTS: &[(&str, &str)] = &[
     ("Ищу новую версию", "Looking for a new version"),
     ("Ставлю версию {}", "Installing version {}"),
     ("Не удалось перенести {}", "Could not move {}"),
+    ("эта версия для другого процессора", "this version is for another processor"),
     ("Скачиваю версию {}", "Downloading version {}"),
     ("Версия {} установится, когда вы закроете окно", "Version {} will be installed when you close the window"),
     ("Программа добавлена в доверенные и запущена заново", "The program is trusted now and was started again"),

@@ -1,5 +1,6 @@
 Vigil contains code of others under the licenses below. It also contains the standard library of
-Rust (MIT OR Apache-2.0, https://www.rust-lang.org) and the runtime of mingw-w64 and GCC.
+Rust (MIT OR Apache-2.0, https://www.rust-lang.org) and the runtime of mingw-w64 and GCC,
+in the version for ARM that of mingw-w64 and LLVM (Apache-2.0 WITH LLVM-exception).
 
 ================================================================================
 

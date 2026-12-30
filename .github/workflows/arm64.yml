@@ -1,0 +1,72 @@
+# Tests the version for ARM on a real computer with Windows for ARM. Publishes nothing.
+name: ARM64
+on:
+  push:
+    branches: [arm64]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_TARGET: aarch64-pc-windows-gnullvm
+      CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS: -Ctarget-feature=+crt-static
+      MINGW: llvm-mingw-20261215-ucrt-aarch64
+      MINGW_SHA256: 229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          $zip = "$env:RUNNER_TEMP\mingw.zip"
+          curl.exe -sSfL -o $zip "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$env:MINGW.zip"
+          if ((Get-FileHash $zip).Hash -ne $env:MINGW_SHA256) { throw "wrong checksum" }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP
+          "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=$env:RUNNER_TEMP\$env:MINGW\bin\aarch64-w64-mingw32-clang.exe" >> $env:GITHUB_ENV
+          rustup target add aarch64-pc-windows-gnullvm
+          rustc -vV
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          cargo test --locked --no-run
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Tests with administrator rights
+        if: always()
+        timeout-minutes: 15
+        run: |
+          $failed = @()
+          foreach ($test in "installing_and_removing_leaves_nothing_behind", "auditing_is_put_back_after_a_restart",
+              "a_very_short_read_is_noticed", "only_the_secrets_of_a_browser_raise_an_alarm",
+              "subscription_delivers_only_new_events", "show_which_reads_are_noticed",
+              "show_who_is_stopped_with_the_kernel_reporting", "an_encrypted_connection_works") {
+            cargo test --locked $test -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { $failed += $test }
+          }
+          if ($failed) { throw "failed: $failed" }
+
+      - name: Pictures of the window
+        if: always()
+        run: |
+          $env:VIGIL_PREVIEW_DIR = "$env:RUNNER_TEMP\pages"
+          New-Item -ItemType Directory -Force $env:VIGIL_PREVIEW_DIR | Out-Null
+          cargo test --locked preview_pages -- --ignored
+          (Get-ChildItem $env:VIGIL_PREVIEW_DIR).Count
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pages
+          path: ${{ runner.temp }}/pages
+          retention-days: 7

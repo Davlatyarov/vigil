@@ -16,7 +16,9 @@ fn main() {
         None
     };
 
-    let coff_bytes = build_win64_rsrc_coff(ico_bytes.as_deref());
+    // The processor it is built for, not the one it is built on.
+    let arm = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
+    let coff_bytes = build_win64_rsrc_coff(ico_bytes.as_deref(), arm);
     let obj_path = out_dir.join("canary_resources.o");
     fs::write(&obj_path, coff_bytes).expect("Failed to write COFF resource object");
 
@@ -25,7 +27,7 @@ fn main() {
 
 const APP_MANIFEST_XML: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="Vigil.Security.Desktop" version="1.0.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="Vigil.Security.Desktop" version="1.0.0.0" processorArchitecture="*"/>
   <description>Vigil: protection of sessions, passwords and the clipboard</description>
   <dependency>
     <dependentAssembly>
@@ -47,8 +49,8 @@ struct ResourceItem {
 }
 
 /// Parses `.ico` file into `RT_ICON` entries + `RT_GROUP_ICON` (ID 1) and adds `RT_MANIFEST` (ID 1),
-/// then serializes a valid x86_64 COFF object file containing `.rsrc` with `IMAGE_REL_AMD64_ADDR32NB` relocations.
-fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
+/// then serializes a valid COFF object file for x86_64 or ARM64 containing `.rsrc` with `ADDR32NB` relocations.
+fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>, arm: bool) -> Vec<u8> {
     let mut items: Vec<ResourceItem> = Vec::new();
 
     if let Some(ico) = ico_raw {
@@ -201,7 +203,10 @@ fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
         }
     }
 
-    // Wrap `.rsrc` into an x86_64 COFF Object File
+    // Machine, and the number of the relocation ADDR32NB on it
+    let (machine, addr32nb) = if arm { (0xAA64u16, 2u16) } else { (0x8664, 3) };
+
+    // Wrap `.rsrc` into a COFF Object File
     // Header (20 bytes) + 1 Section Header (40 bytes) = 60 bytes
     let mut coff = Vec::<u8>::new();
     let section_data_ptr = 60u32;
@@ -210,7 +215,7 @@ fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
     let symtab_ptr = relocs_ptr + (n_relocs as u32) * 10;
 
     // IMAGE_FILE_HEADER (20 bytes)
-    coff.extend_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
+    coff.extend_from_slice(&machine.to_le_bytes());
     coff.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections: 1
     coff.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
     coff.extend_from_slice(&symtab_ptr.to_le_bytes()); // PointerToSymbolTable
@@ -234,11 +239,11 @@ fn build_win64_rsrc_coff(ico_raw: Option<&[u8]>) -> Vec<u8> {
     // Section Raw Data
     coff.extend_from_slice(&rsrc);
 
-    // Relocations (10 bytes each: u32 VirtualAddress, u32 SymbolTableIndex=0, u16 Type=IMAGE_REL_AMD64_ADDR32NB(3))
+    // Relocations (10 bytes each: u32 VirtualAddress, u32 SymbolTableIndex=0, u16 Type)
     for vaddr in reloc_vaddrs {
         coff.extend_from_slice(&vaddr.to_le_bytes());
         coff.extend_from_slice(&0u32.to_le_bytes());
-        coff.extend_from_slice(&0x0003u16.to_le_bytes());
+        coff.extend_from_slice(&addr32nb.to_le_bytes());
     }
 
     // Symbol Table: 1 entry (18 bytes) for `.rsrc` section
