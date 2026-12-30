@@ -5,6 +5,7 @@ use crate::audit::AuditSwitch;
 use crate::autostart::{current_user_sid, delete_task, install_dir, set_autostart};
 use crate::config::GuardConfig;
 use crate::decoys::{self, Homes};
+use crate::folders;
 use crate::lang::{t, Lang};
 use crate::state::{wide_null, wide_text};
 use anyhow::{bail, Context, Result};
@@ -43,7 +44,11 @@ const READ_AND_RUN: &str = "0x1200a9;;;BU";
 /// Settings, journal and the list of decoys are for administrators only: they say where the decoys
 /// are. Everybody may still start the program and see what is in the folder.
 pub fn close_to_others(dir: &Path) -> std::io::Result<()> {
-    crate::sacl::set_access(dir, &format!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;{READ_AND_RUN})"), true)?;
+    for folder in [dir, &dir.join(folders::DATA), &dir.join(folders::LOGS)] {
+        if folder.exists() {
+            crate::sacl::set_access(folder, &format!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;{READ_AND_RUN})"), true)?;
+        }
+    }
     let exe = dir.join("Vigil.exe");
     if exe.exists() {
         let_others_read(&exe)?;
@@ -58,7 +63,7 @@ pub fn let_others_read(file: &Path) -> std::io::Result<()> {
 /// A fresh download: neither installed nor used from this folder before.
 pub fn should_offer(base_dir: &Path) -> bool {
     !is_installed_copy(base_dir)
-        && !base_dir.join("config.toml").exists()
+        && !folders::is_in_use(base_dir)
         && !base_dir.join("Cargo.toml").exists()
 }
 
@@ -224,15 +229,15 @@ pub fn create_shortcut(link: &Path, exe: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Files that Vigil keeps in its folder, besides those with a changing ending.
+/// Files that Vigil keeps in its folders; some also have versions with a further ending.
 const OWN_FILES: [&str; 11] = [
     crate::report::LINK,
     crate::ledger::FILE_NAME,
-    "config.toml",
-    "incidents.toml",
-    "canary_incidents.log",
-    "audit-restore.toml",
-    "admin-autostart.txt",
+    folders::SETTINGS,
+    "journal.toml",
+    "vigil.log",
+    folders::AUDIT,
+    folders::MARKER,
     "task.xml",
     "Vigil.new.exe",
     crate::update::DOWNLOADED,
@@ -246,14 +251,17 @@ pub fn remove_everything(homes_of: impl Fn(PathBuf) -> Homes) -> Vec<String> {
     let mut problems = Vec::new();
 
     let _ = delete_task();
-    let config = dir.join("config.toml");
+    // Also what an earlier version has left.
+    let _ = folders::tidy(&dir);
+    let data = folders::data(&dir);
+    let config = folders::settings(&dir);
     let mut cfg = if config.exists() { GuardConfig::load_or_create(&config).ok() } else { None }
         .unwrap_or_default();
     if set_autostart(false, cfg.response_mode).is_err() {
         problems.push("запись автозапуска".to_string());
     }
 
-    let undo = dir.join("audit-restore.toml");
+    let undo = data.join(folders::AUDIT);
     if undo.exists() {
         // Normally the running copy has done this when it closed.
         crate::sacl::enable_privilege();
@@ -267,7 +275,7 @@ pub fn remove_everything(homes_of: impl Fn(PathBuf) -> Homes) -> Vec<String> {
     cfg.decoy_credentials = false;
     cfg.decoy_telegram = false;
     let decoys_dir = cfg.resolved_canary_dir(&dir);
-    if decoys::deploy(&cfg, &homes_of(decoys_dir.clone()), &dir.join(crate::ledger::FILE_NAME)).is_err() {
+    if decoys::deploy(&cfg, &homes_of(decoys_dir.clone()), &data.join(crate::ledger::FILE_NAME)).is_err() {
         problems.push("файлы-ловушки".to_string());
     }
     let _ = fs::remove_dir(&decoys_dir);
@@ -280,7 +288,9 @@ pub fn remove_everything(homes_of: impl Fn(PathBuf) -> Homes) -> Vec<String> {
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, wide_null(UNINSTALL_KEY).as_ptr());
     }
 
-    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+    let logs = dir.join(folders::LOGS);
+    let all = [&data, &logs, &dir].into_iter().flat_map(|folder| fs::read_dir(folder).into_iter().flatten().flatten());
+    for entry in all {
         let name = entry.file_name().to_string_lossy().to_string();
         let ours = OWN_FILES.iter().any(|own| {
             name.strip_prefix(own).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
@@ -288,6 +298,9 @@ pub fn remove_everything(homes_of: impl Fn(PathBuf) -> Homes) -> Vec<String> {
         if ours {
             let _ = fs::remove_file(entry.path());
         }
+    }
+    for folder in [&data, &logs] {
+        let _ = fs::remove_dir(folder);
     }
     remove_program(&dir.join("Vigil.exe"));
     // Anything else in there is not ours.
@@ -368,7 +381,7 @@ mod tests {
         fs::rename(dir.join("Vigil.new.exe"), dir.join("Vigil.exe")).unwrap();
         register().unwrap();
         close_to_others(&dir).unwrap();
-        let decoys = decoys::deploy(&cfg, &homes(home.join("Backups")), &dir.join(crate::ledger::FILE_NAME)).unwrap();
+        let decoys = decoys::deploy(&cfg, &homes(home.join("Backups")), &folders::data(&dir).join(crate::ledger::FILE_NAME)).unwrap();
         assert!(!decoys.files.is_empty());
         assert!(in_registry() && task_exists() && is_admin_autostart_enabled());
         assert!(start_menu_link().exists());
@@ -379,7 +392,7 @@ mod tests {
             let out = Command::new("powershell.exe").args(["-NoProfile", "-Command", &command]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        for secret in ["config.toml", crate::ledger::FILE_NAME, "admin-autostart.txt"] {
+        for secret in [r"Data\settings.toml", r"Data\decoys.toml", r"Data\admin-autostart.txt"] {
             let access = access(secret);
             assert!(access.contains(";BA)"), "{access}");
             for others in [";BU)", ";WD)", ";AU)", ";AC)", ";IU)"] {
@@ -389,10 +402,20 @@ mod tests {
         assert!(access("Vigil.exe").contains("0x1200a9;;;BU)"));
 
         // An update keeps the settings.
-        fs::write(dir.join("incidents.toml"), "records = []\n").unwrap();
-        let before = fs::read_to_string(dir.join("config.toml")).unwrap();
+        fs::write(dir.join(folders::JOURNAL), "records = []\n").unwrap();
+        let before = fs::read_to_string(folders::settings(&dir)).unwrap();
         prepare_admin_autostart(&GuardConfig::default(), &dir, None).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), before);
+        assert_eq!(fs::read_to_string(folders::settings(&dir)).unwrap(), before);
+
+        // So does one from a version that kept everything beside the program.
+        fs::rename(folders::settings(&dir), dir.join("config.toml")).unwrap();
+        fs::rename(folders::data(&dir).join("decoys.toml"), dir.join("decoys.toml")).unwrap();
+        prepare_admin_autostart(&GuardConfig::default(), &dir, None).unwrap();
+        assert!(!folders::settings(&dir).exists());
+        folders::tidy(&dir).unwrap();
+        close_to_others(&dir).unwrap();
+        assert_eq!(fs::read_to_string(folders::settings(&dir)).unwrap(), before);
+        assert!(!access(r"Data\settings.toml").contains(";BU)") && !access(r"Data\decoys.toml").contains(";BU)"));
 
         assert_eq!(remove_everything(homes), Vec::<String>::new());
         assert!(!dir.exists() && !in_registry() && !task_exists());

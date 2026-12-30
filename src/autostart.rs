@@ -1,4 +1,5 @@
 use crate::config::{GuardConfig, ResponseMode};
+use crate::folders;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -126,10 +127,11 @@ pub fn set_autostart(enable: bool, mode: ResponseMode) -> Result<()> {
 const TASK_NAME: &str = if cfg!(test) { "VigilTest" } else { "Vigil" };
 /// Exists while the task is registered. The task itself may be unreadable without admin rights,
 /// while this file can be read by everyone and written only by administrators.
-const MARKER_FILE: &str = "admin-autostart.txt";
+const MARKER_FILE: &str = folders::MARKER;
 
 pub fn is_admin_autostart_enabled() -> bool {
-    install_dir().join(MARKER_FILE).exists()
+    // The second place is that of versions up to 2.13.
+    folders::data(&install_dir()).join(MARKER_FILE).exists() || install_dir().join(MARKER_FILE).exists()
 }
 
 /// The elevated copy lives where only administrators can write. A task pointing at a
@@ -150,7 +152,9 @@ pub fn prepare_admin_autostart(
     let sid = current_user_sid().context("Не удалось определить пользователя")?;
 
     let dir = install_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("Нет доступа к {}", dir.display()))?;
+    for folder in [&dir, &dir.join(folders::DATA), &dir.join(folders::LOGS)] {
+        fs::create_dir_all(folder).with_context(|| format!("Нет доступа к {}", folder.display()))?;
+    }
     crate::setup::close_to_others(&dir).context("Не удалось закрыть папку Vigil от других программ")?;
     let source = std::env::current_exe()?;
     if !is_same_file(&source, &dir.join("Vigil.exe")) {
@@ -158,16 +162,18 @@ pub fn prepare_admin_autostart(
     }
 
     // Keep the settings of an existing installation.
-    let config_path = dir.join("config.toml");
-    if !config_path.exists() {
+    // Those of an earlier version stay
+    // where they are for now: the running copy still uses them.
+    let config_path = folders::settings(&dir);
+    if !folders::is_in_use(&dir) {
         let mut installed = cfg.clone();
         installed.canary_dir = cfg.resolved_canary_dir(base_dir);
-        installed.log_file = PathBuf::from("canary_incidents.log");
-        installed.incidents_file = PathBuf::from("incidents.toml");
+        installed.log_file = PathBuf::from(folders::LOG);
+        installed.incidents_file = PathBuf::from(folders::JOURNAL);
         installed.save(&config_path)?;
         let journal = cfg.resolved_incidents_file(base_dir);
-        if journal.exists() && !is_same_file(&journal, &dir.join("incidents.toml")) {
-            let _ = fs::copy(journal, dir.join("incidents.toml"));
+        if journal.exists() && !is_same_file(&journal, &dir.join(folders::JOURNAL)) {
+            let _ = fs::copy(journal, dir.join(folders::JOURNAL));
         }
     }
 
@@ -181,7 +187,7 @@ pub fn prepare_admin_autostart(
     let created = run_schtasks(&["/create", "/tn", TASK_NAME, "/f", "/xml", &xml_path.to_string_lossy()]);
     let _ = fs::remove_file(&xml_path);
     created?;
-    fs::write(dir.join(MARKER_FILE), "Vigil: Task Scheduler autostart is on\r\n")?;
+    fs::write(folders::data(&dir).join(MARKER_FILE), "Vigil: Task Scheduler autostart is on\r\n")?;
 
     // One autostart entry is enough; the non-elevated one could win the race at logon.
     set_autostart(false, cfg.response_mode)
@@ -213,7 +219,9 @@ pub fn finish_admin_autostart() -> Result<()> {
 
 pub fn remove_admin_autostart() -> Result<()> {
     delete_task()?;
-    let _ = fs::remove_file(install_dir().join(MARKER_FILE));
+    for dir in [folders::data(&install_dir()), install_dir()] {
+        let _ = fs::remove_file(dir.join(MARKER_FILE));
+    }
     Ok(())
 }
 

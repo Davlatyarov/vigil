@@ -14,6 +14,9 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Writes a neighbouring file first and then swaps it in: readers see the old text or the new one.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
     let tmp = with_suffix(path, ".tmp");
     let mut file = File::create(&tmp)?;
     file.write_all(text.as_bytes())?;

@@ -1312,7 +1312,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 .config
                 .read()
                 .map(|c| c.resolved_incidents_file(&ctx.base_dir))
-                .unwrap_or_else(|_| ctx.base_dir.join("incidents.toml"));
+                .unwrap_or_else(|_| ctx.base_dir.join(crate::folders::JOURNAL));
             if let Ok(mut store) = ctx.incidents.lock() {
                 store.clear(&inc_path);
             }
@@ -1324,7 +1324,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 .config
                 .read()
                 .map(|c| c.resolved_incidents_file(&ctx.base_dir))
-                .unwrap_or_else(|_| ctx.base_dir.join("incidents.toml"));
+                .unwrap_or_else(|_| ctx.base_dir.join(crate::folders::JOURNAL));
             if let Ok(mut store) = ctx.incidents.lock() {
                 store.remove_by_id(id, &inc_path);
             }
@@ -1359,7 +1359,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 .config
                 .read()
                 .map(|c| c.resolved_incidents_file(&ctx.base_dir))
-                .unwrap_or_else(|_| ctx.base_dir.join("incidents.toml"));
+                .unwrap_or_else(|_| ctx.base_dir.join(crate::folders::JOURNAL));
             if let Ok(mut store) = ctx.incidents.lock() {
                 if let Some(r) = store.records.iter_mut().find(|r| r.id == rec_id) {
                     r.status = match res {
@@ -1389,7 +1389,7 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                 .config
                 .read()
                 .map(|c| c.resolved_incidents_file(&ctx.base_dir))
-                .unwrap_or_else(|_| ctx.base_dir.join("incidents.toml"));
+                .unwrap_or_else(|_| ctx.base_dir.join(crate::folders::JOURNAL));
             if let Ok(mut store) = ctx.incidents.lock() {
                 if let Some(r) = store.records.iter_mut().find(|r| r.id == rec_id) {
                     r.status = IncidentStatus::UnfrozenTrusted;

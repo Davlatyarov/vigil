@@ -3,6 +3,8 @@
 /dist/
 
 # Machine-specific settings and logs (contain personal paths)
+/Data/
+/Logs/
 /config.toml
 /incidents.toml
 /canary_incidents.log

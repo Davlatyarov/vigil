@@ -36,7 +36,7 @@ impl AuditSwitch {
     /// Continues with the record of an earlier run if there is one: what Windows reports now
     /// would be our own setting then.
     pub fn open(base_dir: &Path) -> Self {
-        let file = base_dir.join("audit-restore.toml");
+        let file = crate::folders::data(base_dir).join(crate::folders::AUDIT);
         let undo = fs::read_to_string(&file).ok().and_then(|raw| toml::from_str(&raw).ok());
         Self { file, undo: undo.unwrap_or_default() }
     }
@@ -192,7 +192,7 @@ mod tests {
         for path in [&guarded, &file] {
             assert!(!sacl::read(path).unwrap().contains('('), "{path:?}");
         }
-        assert!(!dir.join("audit-restore.toml").exists());
+        assert!(!crate::folders::data(&dir).join(crate::folders::AUDIT).exists());
 
         // A rule for one file only.
         let mut audit = AuditSwitch::open(&dir);

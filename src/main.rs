@@ -10,6 +10,7 @@ mod config;
 mod decoys;
 mod browser_guard;
 mod filetrace;
+mod folders;
 mod gui;
 mod incidents;
 mod instant;
@@ -152,7 +153,8 @@ fn run() -> Result<()> {
         }
     }
 
-    let resolved_config_path = config_path.unwrap_or_else(|| base_dir.join("config.toml"));
+    folders::tidy(&base_dir)?;
+    let resolved_config_path = config_path.unwrap_or_else(|| folders::settings(&base_dir));
     let mut cfg = GuardConfig::load_or_create(&resolved_config_path)?;
     cfg.language.use_it();
     if let Some(m) = mode_override {
@@ -323,7 +325,7 @@ fn install(for_user: Option<&str>) -> Result<()> {
 
 /// Started by the running copy, which has downloaded and checked this one. Shows no window.
 fn install_update(for_user: Option<&str>) -> Result<()> {
-    if !is_process_elevated() || !install_dir().join("config.toml").exists() {
+    if !is_process_elevated() || !folders::is_in_use(&install_dir()) {
         anyhow::bail!("Обновлять нечего: Vigil не установлен.");
     }
     install_admin_autostart(&GuardConfig::default(), &install_dir(), for_user)?;

@@ -54,6 +54,7 @@ pub fn keep_up_to_date(ctx: &AppContext) {
     if !ctx.is_elevated || !is_installed_copy(&ctx.base_dir) {
         return;
     }
+    let dir = crate::folders::data(&ctx.base_dir);
     let (mut was_open, mut looked) = (false, None::<Instant>);
     let mut ready: Option<(PathBuf, String)> = None;
     while ctx.running.load(Ordering::Relaxed) {
@@ -76,15 +77,15 @@ pub fn keep_up_to_date(ctx: &AppContext) {
             }
             looked = Some(Instant::now());
             // Left from the last time; the program in it has ended long ago.
-            let _ = fs::remove_file(ctx.base_dir.join(DOWNLOADED));
+            let _ = fs::remove_file(dir.join(DOWNLOADED));
             note("Ищу новую версию".to_string());
             let found = look(source, KEY).and_then(|release| match release {
                 Some(release) if is_newer(&release.version, VERSION) => {
-                    if !asked && tried_lately(&ctx.base_dir, &release.version) {
+                    if !asked && tried_lately(&dir, &release.version) {
                         bail!("версия {} не установилась", release.version);
                     }
                     note(format!("Скачиваю версию {}", release.version));
-                    let program = download(source, &release, &ctx.base_dir)?;
+                    let program = download(source, &release, &dir)?;
                     let text = format!("Версия {} установится, когда вы закроете окно", release.version);
                     ready = Some((program, release.version));
                     Ok(text)
@@ -100,7 +101,7 @@ pub fn keep_up_to_date(ctx: &AppContext) {
         if is_good_moment(asked, wanted, is_window_open(ctx), stays) {
             if let Some((program, version)) = ready.take() {
                 note(format!("Ставлю версию {version}"));
-                if let Err(e) = install(&program, &version, &ctx.base_dir) {
+                if let Err(e) = install(&program, &version, &dir) {
                     note(format!("Не удалось обновить: {e:#}"));
                 }
             }

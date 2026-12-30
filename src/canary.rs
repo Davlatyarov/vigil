@@ -40,7 +40,7 @@ pub fn deploy_and_collect_targets(cfg: &GuardConfig, base_dir: &Path) -> Result<
     let canary_root = clean_win_path(&main);
     // Up to version 2.4 they lay next to the program, where no thief looks, and in 2.5 in a folder
     // with the same name everywhere, and in one that could be worked out up to 2.11.
-    let list = base_dir.join(ledger::FILE_NAME);
+    let list = crate::folders::data(base_dir).join(ledger::FILE_NAME);
     let former = [base_dir.join(decoys::MAIN_DIR), decoys::former_main_dir()];
     for former in former.into_iter().chain(decoys::predictable_main_dirs()) {
         if former.is_dir() && clean_win_path(&former) != canary_root {

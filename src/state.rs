@@ -132,7 +132,7 @@ impl AppContext {
         let Some(folder) = crate::decoys::folder_owned_by(&targets.among_programs, decoy, exe) else {
             return false;
         };
-        crate::decoys::give_up(&self.base_dir.join(crate::ledger::FILE_NAME), folder);
+        crate::decoys::give_up(&crate::folders::data(&self.base_dir).join(crate::ledger::FILE_NAME), folder);
         true
     }
 
@@ -158,7 +158,7 @@ impl AppContext {
 
     /// Does what the user decided about a changed decoy; returns what to tell them.
     pub fn answer_changed_decoy(&self, path: &Path, answer: Answer) -> String {
-        let done = crate::decoys::answer(&self.base_dir.join(crate::ledger::FILE_NAME), path, answer);
+        let done = crate::decoys::answer(&crate::folders::data(&self.base_dir).join(crate::ledger::FILE_NAME), path, answer);
         self.refresh_targets();
         match done {
             Ok(Some(now)) if answer == Answer::MineRename => {

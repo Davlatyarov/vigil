@@ -1,4 +1,5 @@
 use crate::decoys::{default_main_dir, former_main_dir, predictable_main_dirs, MAIN_DIR, OLD_MAIN_DIR};
+use crate::folders;
 use crate::lang::Lang;
 use crate::storage::{set_aside_broken, with_suffix, write_atomic};
 use crate::signature::{self, Signature};
@@ -156,7 +157,7 @@ fn default_true() -> bool {
 }
 
 fn default_incidents_file() -> PathBuf {
-    PathBuf::from("incidents.toml")
+    PathBuf::from(folders::JOURNAL)
 }
 
 impl Default for GuardConfig {
@@ -179,7 +180,7 @@ impl Default for GuardConfig {
             decoy_telegram: true,
             deploy_documents_baits: true,
             decoys_among_programs: true,
-            log_file: PathBuf::from("canary_incidents.log"),
+            log_file: PathBuf::from(folders::LOG),
             incidents_file: default_incidents_file(),
             trusted_system_paths: vec![
                 "c:\\windows\\explorer.exe".to_string(),
@@ -845,7 +846,7 @@ impl GuardConfig {
         Ok(cfg)
     }
 
-    /// The settings, their text, and whether the decoys got another folder, which has to be saved.
+    /// The settings, their text, and whether a place in them has changed, which has to be saved.
     fn read(path: &Path) -> Result<(Self, String, bool)> {
         let mut raw = fs::read_to_string(path);
         for _ in 0..5 {
@@ -868,6 +869,14 @@ impl GuardConfig {
         if moved {
             cfg.canary_dir = default_main_dir();
         }
+        let renamed = cfg.log_file == Path::new(folders::OLD_LOG) || cfg.incidents_file == Path::new(folders::OLD_JOURNAL);
+        if cfg.log_file == Path::new(folders::OLD_LOG) {
+            cfg.log_file = PathBuf::from(folders::LOG);
+        }
+        if cfg.incidents_file == Path::new(folders::OLD_JOURNAL) {
+            cfg.incidents_file = default_incidents_file();
+        }
+        let moved = moved || renamed;
         // Parts of paths were accepted once and matched far too much.
         for rule in &mut cfg.protected_apps {
             rule.allowed_executables.retain(|entry| is_absolute(entry));

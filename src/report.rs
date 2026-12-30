@@ -89,7 +89,7 @@ impl Report {
     /// In the browser of the user. We may have admin rights, which a browser must not get, so the
     /// desktop shell opens it. It takes a file but not such a long address.
     pub fn open(&self, kind: Kind, base_dir: &Path) -> Result<()> {
-        let link = base_dir.join(LINK);
+        let link = crate::folders::data(base_dir).join(LINK);
         std::fs::write(&link, format!("[InternetShortcut]\r\nURL={}\r\n", self.address(kind)))?;
         if is_installed_copy(base_dir) {
             crate::setup::let_others_read(&link)?;
