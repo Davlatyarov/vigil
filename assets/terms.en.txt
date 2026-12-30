@@ -10,4 +10,4 @@ This is a short summary. The full text of the license: https://www.gnu.org/licen
 
 Your data
 
-Vigil does not send your files, passwords or journal anywhere. Once a day it asks GitHub whether there is a new version. GitHub then sees the internet address of your computer. You can switch this off in the settings.
+Vigil does not send your files, passwords or journal anywhere. When you open the window, it asks GitHub whether there is a new version. GitHub then sees the internet address of your computer. You can switch this off in the settings.

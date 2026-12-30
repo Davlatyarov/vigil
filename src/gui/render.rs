@@ -1281,7 +1281,7 @@ fn general(ui: &mut Ui, ctx: &Arc<AppContext>, inner: RectI, scroll: i32) -> (Re
             area,
             y,
             "Обновлять автоматически",
-            "Раз в день искать новую версию на GitHub и ставить её. Подделку Vigil не примет",
+            "Искать новую версию, когда вы открываете окно, и ставить, когда закрываете. Подделку Vigil не примет",
             cfg.auto_update,
             UiAction::ToggleAutoUpdate,
         );

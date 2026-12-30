@@ -29,7 +29,6 @@ pub struct AppContext {
     pub tray_hwnd: AtomicIsize,
     pub gui_hwnd: AtomicIsize,
     pub selected_incident_id: AtomicU64,
-    pub first_close_notified: AtomicBool,
     pub is_elevated: bool,
     pub kernel_audit_active: AtomicBool,
     /// The user wants to know whether there is a new version, and what came of it.
@@ -63,7 +62,6 @@ impl AppContext {
             tray_hwnd: AtomicIsize::new(0),
             gui_hwnd: AtomicIsize::new(0),
             selected_incident_id: AtomicU64::new(first_id),
-            first_close_notified: AtomicBool::new(false),
             is_elevated: is_process_elevated(),
             kernel_audit_active: AtomicBool::new(false),
             update_asked: AtomicBool::new(false),
@@ -154,7 +152,7 @@ impl AppContext {
             1 => format!("Файл «{name}» кто-то изменил. Он пока охраняется. Откройте Vigil и ответьте, ваш ли это файл."),
             n => format!("Изменены ловушки: {n}, среди них «{name}». Они пока охраняются. Откройте Vigil и ответьте, ваши ли это файлы."),
         };
-        self.notify("Ловушку изменили", &text, true);
+        self.notify_once(&format!("changed {}", path.display()), "Ловушку изменили", &text, true);
         self.request_gui_repaint();
     }
 
@@ -193,6 +191,20 @@ impl AppContext {
                 crate::gui::refresh(hwnd);
             }
         }
+    }
+
+    /// For what is good to know but no reason to disturb the user again, even after a restart.
+    pub fn notify_once(&self, key: &str, title: &str, body: &str, is_warning: bool) {
+        {
+            let mut cfg = self.config.write().unwrap();
+            // Whoever switches notifications off does not want to get this one later either.
+            if cfg.told.iter().any(|told| told == key) {
+                return;
+            }
+            cfg.told.push(key.to_string());
+            let _ = cfg.save(&self.config_path);
+        }
+        self.notify(title, body, is_warning);
     }
 
     pub fn notify(&self, title: &str, body: &str, is_warning: bool) {

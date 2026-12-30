@@ -1060,17 +1060,16 @@ unsafe extern "system" fn gui_wnd_proc(
                             rc.release_and_trim_ram();
                         }
                     }
-                    if !ctx.first_close_notified.swap(true, Ordering::Relaxed) {
-                        ctx.notify(
-                            "Vigil работает в фоне",
-                            crate::tray::how_to_open(
-                                ctx,
-                                "Окно скрыто, защита продолжает работать. Значок находится возле часов.",
-                                "Окно скрыто, защита продолжает работать. Чтобы открыть его, запустите Vigil ещё раз.",
-                            ),
-                            false,
-                        );
-                    }
+                    ctx.notify_once(
+                        "closed",
+                        "Vigil работает в фоне",
+                        crate::tray::how_to_open(
+                            ctx,
+                            "Окно скрыто, защита продолжает работать. Значок находится возле часов.",
+                            "Окно скрыто, защита продолжает работать. Чтобы открыть его, запустите Vigil ещё раз.",
+                        ),
+                        false,
+                    );
                     return 0;
                 }
                 ctx.running.store(false, Ordering::SeqCst);
@@ -1423,17 +1422,9 @@ fn handle_ui_action(hwnd: HWND, action: UiAction) {
                         );
                     }
                 }
-                ctx.notify(
-                    "Программа добавлена в доверенные",
-                    &format!("Запущена заново:\n{exe_path}"),
-                    false,
-                );
+                set_flash_message("Программа добавлена в доверенные и запущена заново");
             } else {
-                ctx.notify(
-                    "Программа добавлена в доверенные",
-                    &exe_path,
-                    false,
-                );
+                set_flash_message("Программа добавлена в доверенные");
             }
         }
         UiAction::AddWhitelistExe => {

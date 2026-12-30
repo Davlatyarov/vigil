@@ -125,7 +125,7 @@ pub struct GuardConfig {
     /// Settings from before 2.11 have none: everything was Russian then.
     #[serde(default = "russian")]
     pub language: Lang,
-    /// Look for new versions once a day and install them.
+    /// Look for new versions when the window is opened and install them.
     #[serde(default = "default_true")]
     pub auto_update: bool,
     /// Where to look instead of the usual place.
@@ -134,6 +134,9 @@ pub struct GuardConfig {
     /// The page that explains Vigil after the installation.
     #[serde(default = "default_true")]
     pub welcome_shown: bool,
+    /// What the user has been told and need not hear again.
+    #[serde(default)]
+    pub told: Vec<String>,
     /// Set when the settings file was unreadable; shown to the user once.
     #[serde(skip)]
     pub load_warning: Option<String>,
@@ -192,6 +195,7 @@ impl Default for GuardConfig {
             auto_update: true,
             update_url: None,
             welcome_shown: true,
+            told: Vec::new(),
             load_warning: None,
             protected_apps: Vec::new(),
             publishers: BTreeMap::new(),

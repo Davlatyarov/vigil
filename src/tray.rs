@@ -47,7 +47,7 @@ static TRAY_CTX: OnceLock<Arc<AppContext>> = OnceLock::new();
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 
 /// Creates and registers the hidden Win32 tray host window and adds our custom PE brand icon to the Windows 11 tray.
-pub fn init_system_tray(ctx: Arc<AppContext>, show_startup_toast: bool) -> Result<HWND> {
+pub fn init_system_tray(ctx: Arc<AppContext>) -> Result<HWND> {
     let _ = TRAY_CTX.set(Arc::clone(&ctx));
 
     unsafe {
@@ -90,14 +90,6 @@ pub fn init_system_tray(ctx: Arc<AppContext>, show_startup_toast: bool) -> Resul
         let _ = AddClipboardFormatListener(hwnd);
         if wants_icon(&ctx) {
             add_or_restore_tray_icon(&ctx, hwnd);
-        }
-
-        if show_startup_toast {
-            ctx.notify(
-                "Vigil включён",
-                how_to_open(&ctx, "Защита работает. Чтобы открыть окно, нажмите на значок возле часов.", "Защита работает. Чтобы открыть окно, запустите Vigil ещё раз."),
-                false,
-            );
         }
 
         Ok(hwnd)
@@ -534,7 +526,7 @@ mod tests {
     fn a_hidden_icon_comes_back_only_for_a_notification() {
         let dir = std::env::temp_dir().join(format!("vigil-tray-{}", std::process::id()));
         let ctx = AppContext::new(dir.clone(), dir.join("config.toml"), crate::config::GuardConfig::bare_for_tests(), Default::default());
-        let hwnd = init_system_tray(Arc::clone(&ctx), false).unwrap();
+        let hwnd = init_system_tray(Arc::clone(&ctx)).unwrap();
         let soon = Duration::from_secs(3);
         assert!(becomes(hwnd, true, soon), "shown by default");
         ctx.config.write().unwrap().show_tray_icon = false;

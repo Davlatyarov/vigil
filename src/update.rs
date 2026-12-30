@@ -14,7 +14,9 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 use windows_sys::Win32::Security::Cryptography::{
     BCryptDestroyKey, BCryptHash, BCryptImportKeyPair, BCryptVerifySignature, BCRYPT_ECCPUBLIC_BLOB,
     BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_SHA256_ALG_HANDLE,
@@ -33,8 +35,8 @@ const MAX_PROGRAM: u64 = 64 << 20;
 pub const DOWNLOADED: &str = "Vigil.update.exe";
 pub const TRIED: &str = "update-tried.txt";
 
-const FIRST_LOOK: Duration = Duration::from_secs(180);
-const EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Opening the window again soon is no reason to look again.
+const PAUSE: Duration = Duration::from_secs(3600);
 /// If a version could not be installed, it is not tried again at every start.
 const AGAIN: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -45,53 +47,82 @@ struct Release {
     sha256: String,
 }
 
-/// Looks for a new version once a day, and when the user asks. In its own thread.
+/// Looks for a new version when the user opens the window, and installs it once the window is closed
+/// again, so that Vigil neither disturbs nor vanishes in front of the user. When the user asks,
+/// it is installed at once. In its own thread.
 pub fn keep_up_to_date(ctx: &AppContext) {
     if !ctx.is_elevated || !is_installed_copy(&ctx.base_dir) {
         return;
     }
-    let mut next = Instant::now() + FIRST_LOOK;
+    let (mut was_open, mut looked) = (false, None::<Instant>);
+    let mut ready: Option<(PathBuf, String)> = None;
     while ctx.running.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(500));
         let asked = ctx.update_asked.swap(false, Ordering::Relaxed);
-        if !asked && Instant::now() < next {
-            continue;
-        }
-        next = Instant::now() + EVERY;
-        let cfg = ctx.config.read().unwrap().clone();
-        if !asked && !cfg.auto_update {
-            continue;
-        }
-        // Left from the last time; the program in it has ended long ago.
-        let _ = fs::remove_file(ctx.base_dir.join(DOWNLOADED));
+        let open = is_window_open(ctx);
+        let opened = open && !std::mem::replace(&mut was_open, open);
+        let (wanted, stays, source) = {
+            let cfg = ctx.config.read().unwrap();
+            (cfg.auto_update, cfg.minimize_to_tray, cfg.update_url.clone())
+        };
+        let source = source.as_deref().unwrap_or(SOURCE);
         let note = |text: String| {
             *ctx.update_note.lock().unwrap() = text;
             ctx.request_gui_repaint();
         };
-        note("Ищу новую версию".to_string());
-        let source = cfg.update_url.as_deref().unwrap_or(SOURCE);
-        let found = look(source, KEY).and_then(|release| match release {
-            Some(release) if is_newer(&release.version, VERSION) => {
-                if !asked && tried_lately(&ctx.base_dir, &release.version) {
-                    bail!("версия {} не установилась", release.version);
-                }
-                note(format!("Ставлю версию {}", release.version));
-                let program = download(source, &release, &ctx.base_dir)?;
-                ctx.notify(
-                    "Vigil обновляется",
-                    &format!("Ставлю версию {}. Защита вернётся через несколько секунд.", release.version),
-                    false,
-                );
-                fs::write(ctx.base_dir.join(TRIED), &release.version)?;
-                let sid = current_user_sid().context("Не удалось определить пользователя")?;
-                Command::new(program).args(["--update", "--for-user", &sid]).spawn()?;
-                Ok(format!("Ставлю версию {}", release.version))
+        if ready.is_none() {
+            if !(asked || wanted && opened && looked.is_none_or(|at| at.elapsed() > PAUSE)) {
+                continue;
             }
-            Some(_) => Ok("У вас последняя версия".to_string()),
-            None => Ok("Новых версий в интернете пока нет".to_string()),
-        });
-        note(found.unwrap_or_else(|e| format!("Не удалось обновить: {e:#}")));
+            looked = Some(Instant::now());
+            // Left from the last time; the program in it has ended long ago.
+            let _ = fs::remove_file(ctx.base_dir.join(DOWNLOADED));
+            note("Ищу новую версию".to_string());
+            let found = look(source, KEY).and_then(|release| match release {
+                Some(release) if is_newer(&release.version, VERSION) => {
+                    if !asked && tried_lately(&ctx.base_dir, &release.version) {
+                        bail!("версия {} не установилась", release.version);
+                    }
+                    note(format!("Скачиваю версию {}", release.version));
+                    let program = download(source, &release, &ctx.base_dir)?;
+                    let text = format!("Версия {} установится, когда вы закроете окно", release.version);
+                    ready = Some((program, release.version));
+                    Ok(text)
+                }
+                Some(_) => Ok("У вас последняя версия".to_string()),
+                None => Ok("Новых версий в интернете пока нет".to_string()),
+            });
+            note(found.unwrap_or_else(|e| {
+                looked = None;
+                format!("Не удалось обновить: {e:#}")
+            }));
+        }
+        if is_good_moment(asked, wanted, is_window_open(ctx), stays) {
+            if let Some((program, version)) = ready.take() {
+                note(format!("Ставлю версию {version}"));
+                if let Err(e) = install(&program, &version, &ctx.base_dir) {
+                    note(format!("Не удалось обновить: {e:#}"));
+                }
+            }
+        }
     }
+}
+
+/// `stays`: Vigil goes on when its window is closed. If not, there is no better moment later.
+fn is_good_moment(asked: bool, wanted: bool, open: bool, stays: bool) -> bool {
+    asked || wanted && (!open || !stays)
+}
+
+fn install(program: &Path, version: &str, dir: &Path) -> Result<()> {
+    fs::write(dir.join(TRIED), version)?;
+    let sid = current_user_sid().context("Не удалось определить пользователя")?;
+    Command::new(program).args(["--update", "--for-user", &sid]).spawn()?;
+    Ok(())
+}
+
+fn is_window_open(ctx: &AppContext) -> bool {
+    let window = ctx.gui_hwnd.load(Ordering::Relaxed) as HWND;
+    !window.is_null() && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
 }
 
 fn tried_lately(dir: &Path, version: &str) -> bool {
@@ -382,5 +413,14 @@ mod tests {
         .unwrap());
         assert!(size > 100);
         assert!(!get("https://github.com/no-such-page-here/x/y", 1 << 20, &mut |_| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn an_update_waits_until_the_window_is_closed() {
+        assert!(!is_good_moment(false, true, true, true));
+        assert!(is_good_moment(false, true, false, true));
+        assert!(is_good_moment(false, true, true, false), "closing the window would end Vigil");
+        assert!(is_good_moment(true, false, true, true), "asked for");
+        assert!(!is_good_moment(false, false, false, true), "switched off meanwhile");
     }
 }

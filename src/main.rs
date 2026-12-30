@@ -239,7 +239,7 @@ fn run_guard_locked(
     let ctx = AppContext::new(base_dir, resolved_config_path, cfg, targets);
 
     // Initialize Windows 11 system tray icon
-    let _tray_hwnd = init_system_tray(Arc::clone(&ctx), start_in_background)?;
+    let _tray_hwnd = init_system_tray(Arc::clone(&ctx))?;
 
     if let Some(text) = load_warning {
         // Shown even if notifications are off: the settings may have changed.
@@ -574,7 +574,7 @@ fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>, warned: &
                 warned.push(exe.clone());
                 if config::is_telegram(&exe) {
                     let place = exe.parent().unwrap_or(&exe).display();
-                    ctx.notify("Telegram работает без охраны", &format!("{place}\n{advice}"), true);
+                    ctx.notify_once(&format!("unguarded {place}"), "Telegram работает без охраны", &format!("{place}\n{advice}"), true);
                 }
             }
             // Once the user brings it back, it is to be looked at afresh.
@@ -587,7 +587,8 @@ fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>, warned: &
         seen.push(exe.clone());
         let place = exe.parent().unwrap_or(&exe).display().to_string();
         if !config::is_telegram(&exe) {
-            ctx.notify(
+            ctx.notify_once(
+                &format!("unsigned {place}"),
                 "Копия Telegram без охраны",
                 &format!("{place}\nНа ней нет подписи Telegram. Если вы ей доверяете, добавьте её на вкладке «Защита»."),
                 true,
@@ -605,7 +606,6 @@ fn guard_running_messengers(ctx: &AppContext, seen: &mut Vec<PathBuf>, warned: &
             added
         };
         if added {
-            ctx.notify("Telegram под охраной", &format!("Vigil нашёл его в папке {place}"), false);
             ctx.request_gui_repaint();
         }
     }

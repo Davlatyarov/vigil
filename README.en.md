@@ -24,7 +24,7 @@ A program that touches a decoy or data that is not its own is **frozen**. It sta
 
 You need Windows 10 or 11 (64-bit) and an administrator account. Start `Vigil-Setup.exe` and confirm.
 
-Once a day Vigil looks for a new version on GitHub and installs it. It only accepts files signed by its author. You can switch this off in the settings, where you can also change the language.
+When you open the window, Vigil looks for a new version on GitHub. It installs it once you close the window. It only accepts files signed by its author. You can switch this off in the settings, where you can also change the language.
 
 ## If a program you need was stopped
 

@@ -10,6 +10,7 @@ use std::mem::zeroed;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FALSE, FILETIME, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME,
 };
@@ -37,6 +38,9 @@ impl HandledProcess {
     }
 }
 
+/// The same program caught again so soon is no news, but later the user may wonder why it stands still.
+const TELL_AGAIN: Duration = Duration::from_secs(120);
+
 /// Clones share the memory of handled processes, so that two detectors do not report one twice.
 #[derive(Clone)]
 pub struct IncidentResponder {
@@ -44,6 +48,8 @@ pub struct IncidentResponder {
     handled: Arc<Mutex<HashMap<u32, HandledProcess>>>,
     /// Processes that were only warned about.
     warned: Arc<Mutex<HashSet<(u32, u64)>>>,
+    /// Programs the user has just been told about.
+    told: Arc<Mutex<HashMap<String, Instant>>>,
     self_pid: u32,
     ctx: Option<Arc<AppContext>>,
 }
@@ -54,6 +60,7 @@ impl IncidentResponder {
         Self {
             handled: Arc::default(),
             warned: Arc::default(),
+            told: Arc::default(),
             self_pid,
             ctx,
         }
@@ -230,7 +237,9 @@ impl IncidentResponder {
         if let Some(ref c) = self.ctx {
             let inc_path = cfg.resolved_incidents_file(&c.base_dir);
             let mut new_id = 0;
+            let mut known = false;
             if let Ok(mut store) = c.incidents.lock() {
+                known = is_known_warning(&store.records, &rec);
                 store.push_record(rec, &inc_path);
                 if let Some(first) = store.records.first() {
                     new_id = first.id;
@@ -240,7 +249,16 @@ impl IncidentResponder {
                 c.selected_incident_id.store(new_id, Ordering::Relaxed);
             }
             crate::tray::refresh_tray_tooltip(c);
-            c.notify(toast_title, &toast_body, true);
+            let again = self
+                .told
+                .lock()
+                .unwrap()
+                .insert(resolved_path.to_lowercase(), Instant::now())
+                .is_some_and(|before| before.elapsed() < TELL_AGAIN);
+            // It is in the journal in any case.
+            if own_test || !(known || again) {
+                c.notify(toast_title, &toast_body, true);
+            }
             c.request_gui_repaint();
         } else if cfg.enable_notifications {
             send_ephemeral_toast(toast_title, &toast_body, true);
@@ -332,6 +350,18 @@ impl IncidentResponder {
         handled.insert(pid, HandledProcess { started, exe_name_lower });
         true
     }
+}
+
+/// The journal already has a warning about the same program and file. Nothing was stopped, so there
+/// is nothing the user has to do about it a second time.
+fn is_known_warning(journal: &[IncidentRecord], new: &IncidentRecord) -> bool {
+    new.status == IncidentStatus::AlertOnly
+        && journal.iter().any(|old| {
+            old.status == IncidentStatus::AlertOnly
+                && old.own_test == new.own_test
+                && old.process_path.eq_ignore_ascii_case(&new.process_path)
+                && old.target_path.eq_ignore_ascii_case(&new.target_path)
+        })
 }
 
 fn exe_name_lower(path: &str) -> String {
@@ -788,5 +818,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(survived, "ping.exe must not be killed for stealer.exe");
         assert!(log.contains("stealer.exe"));
+    }
+
+    #[test]
+    fn the_same_warning_is_given_once() {
+        let record = |program: &str, file: &str, status| IncidentRecord {
+            id: 0,
+            timestamp: String::new(),
+            pid: 1,
+            process_name: String::new(),
+            process_path: program.into(),
+            target_path: file.into(),
+            category: String::new(),
+            detector: String::new(),
+            process_started: 0,
+            own_test: false,
+            status,
+            related: Vec::new(),
+        };
+        let warning = |program, file| record(program, file, IncidentStatus::AlertOnly);
+        let journal = [warning("C:\\a.exe", "C:\\key"), record("C:\\b.exe", "C:\\key", IncidentStatus::Suspended)];
+        assert!(is_known_warning(&journal, &warning("c:\\A.exe", "C:\\key")));
+        assert!(!is_known_warning(&journal, &warning("C:\\a.exe", "C:\\other")));
+        assert!(!is_known_warning(&journal, &warning("C:\\b.exe", "C:\\key")), "that one was stopped");
+        let caught = record("C:\\a.exe", "C:\\key", IncidentStatus::Suspended);
+        assert!(!is_known_warning(&journal, &caught), "being stopped is always news");
     }
 }
